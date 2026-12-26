@@ -1,0 +1,588 @@
+`timescale 1ns/1ps
+// Outstanding-capacity testbench: varied legal traffic, drain, then probe that
+// 4 reads can be outstanding downstream while no response is given.
+module tb;
+  reg clk = 0;
+  reg rst_n = 0;
+  always #5 clk = ~clk;
+
+  reg         s_arvalid = 0;
+  wire        s_arready;
+  reg  [31:0] s_araddr = 0;
+  reg  [3:0]  s_arid = 0;
+  reg  [7:0]  s_arlen = 0;
+  wire        s_rvalid;
+  reg         s_rready = 0;
+  wire [31:0] s_rdata;
+  wire [3:0]  s_rid;
+  wire        s_rlast;
+  wire        m_arvalid;
+  reg         m_arready = 0;
+  wire [31:0] m_araddr;
+  wire [3:0]  m_arid;
+  wire [7:0]  m_arlen;
+  reg         m_rvalid = 0;
+  wire        m_rready;
+  reg  [31:0] m_rdata = 0;
+  reg  [3:0]  m_rid = 0;
+  reg         m_rlast = 0;
+
+  dut u_dut(
+    .clk(clk), .rst_n(rst_n),
+    .s_arvalid(s_arvalid), .s_arready(s_arready), .s_araddr(s_araddr),
+    .s_arid(s_arid), .s_arlen(s_arlen),
+    .s_rvalid(s_rvalid), .s_rready(s_rready), .s_rdata(s_rdata),
+    .s_rid(s_rid), .s_rlast(s_rlast),
+    .m_arvalid(m_arvalid), .m_arready(m_arready), .m_araddr(m_araddr),
+    .m_arid(m_arid), .m_arlen(m_arlen),
+    .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata),
+    .m_rid(m_rid), .m_rlast(m_rlast));
+
+  // ------------------------------------------------------------ utilities
+  reg finished = 0;
+  task verdict(input pass);
+    begin
+      if (!finished) begin
+        finished = 1;
+        if (pass) $display("VERDICT: PASS");
+        else      $display("VERDICT: FAIL");
+        $finish;
+      end
+    end
+  endtask
+
+  function automatic integer rnd(input integer n);
+    reg [31:0] a, b;
+    begin
+      a = $urandom;
+      b = n;
+      a = a % b;
+      rnd = a;
+    end
+  endfunction
+
+  function automatic [31:0] fdata(input [31:0] a);
+    fdata = (a * 32'h9E3779B1) ^ (a >> 7) ^ 32'h5A5A1234;
+  endfunction
+
+  // ------------------------------------------------------------ knobs (set at negedge)
+  integer todo = 0;
+  integer maxout = 16;
+  integer ar_pct = 100, mar_pct = 100, rv_pct = 100, rr_pct = 100;
+  integer mar_mode = 0, rr_mode = 0;
+  integer idm = 0, lenm = 0, rmode = 0, lat = 0;
+  reg [3:0] fid = 0, fid2 = 0;
+  reg [7:0] flen = 0;
+  reg hold_r = 0, hold_rr = 0, hold_ar = 0;
+  reg [3:0] pid [0:3];
+  reg [7:0] plen [0:3];
+  integer pidx = 0;
+  integer mcnt = 0;
+
+  // ------------------------------------------------------------ state
+  // downstream model, per-ID FIFOs
+  reg [31:0] mq_addr [0:4095];
+  reg [7:0]  mq_len  [0:4095];
+  integer    mq_rdy  [0:4095];
+  integer    mq_seq  [0:4095];
+  reg [7:0]  m_wr [0:15];
+  reg [7:0]  m_rd [0:15];
+  reg [7:0]  m_beat [0:15];
+  integer    m_cnt [0:15];
+  integer    m_out = 0;
+  integer    mseq = 0;
+  reg [3:0]  lastid = 0;
+  // upstream scoreboard, per-ID FIFOs
+  reg [31:0] eq_addr [0:1023];
+  reg [7:0]  eq_len  [0:1023];
+  reg [5:0]  e_wr [0:15];
+  reg [5:0]  e_rd [0:15];
+  reg [7:0]  e_beat [0:15];
+  integer    e_cnt [0:15];
+  integer    s_out = 0;
+
+  integer cyc = 0;
+  integer idle = 0;
+  integer total = 0;
+  reg [3:0] incid = 0;
+  reg [7:0] slen = 0;
+
+  // engine temporaries
+  integer k, bestseq;
+  reg found, prog, pend_nonlast, isl;
+  reg [3:0] sel, cand, start, id, gid;
+  reg [11:0] mi;
+  reg [9:0]  ei;
+  reg [7:0]  glen;
+  reg [31:0] ga, ea;
+  reg [9:0]  goff;
+  reg [19:0] gpage;
+
+  wire drained = (todo == 0) && (s_out == 0) && (m_out == 0) && !s_arvalid;
+
+  always @(posedge clk) begin : engine
+    if (!rst_n) begin
+      for (k = 0; k < 16; k = k + 1) begin
+        m_wr[k] = 0; m_rd[k] = 0; m_beat[k] = 0; m_cnt[k] = 0;
+        e_wr[k] = 0; e_rd[k] = 0; e_beat[k] = 0; e_cnt[k] = 0;
+      end
+      m_out = 0; s_out = 0; idle = 0;
+      s_arvalid <= 0; m_rvalid <= 0; s_rready <= 0; m_arready <= 0;
+    end else begin
+      cyc = cyc + 1;
+      prog = 0;
+
+      // ---- downstream AR capture
+      if (m_arvalid === 1'b1 && m_arready) begin
+        prog = 1;
+        if ((^{m_arid, m_arlen, m_araddr}) === 1'bx) verdict(0);
+        else begin
+          id = m_arid;
+          mi = {id, m_wr[id]};
+          mq_addr[mi] = m_araddr;
+          mq_len[mi]  = m_arlen;
+          mq_rdy[mi]  = (lat > 0) ? cyc + rnd(lat + 1) : cyc;
+          mq_seq[mi]  = mseq;
+          mseq = mseq + 1;
+          m_wr[id] = m_wr[id] + 8'd1;
+          m_cnt[id] = m_cnt[id] + 1;
+          m_out = m_out + 1;
+          mcnt = mcnt + 1;
+          if (m_cnt[id] > 250) verdict(0);
+        end
+      end
+
+      // ---- downstream R
+      if (m_rvalid && m_rready === 1'b1) begin
+        prog = 1;
+        if (m_rlast) m_out = m_out - 1;
+      end
+      if (!m_rvalid || m_rready === 1'b1) begin
+        found = 0;
+        sel = 0;
+        if (!hold_r && m_out > 0 && (rv_pct >= 100 || rnd(100) < rv_pct)) begin
+          case (rmode)
+            0, 3: begin // oldest first / newest first
+              bestseq = 0;
+              for (k = 0; k < 16; k = k + 1) begin
+                cand = k;
+                mi = {cand, m_rd[cand]};
+                if (m_cnt[cand] > 0 && mq_rdy[mi] <= cyc) begin
+                  if (!found || (rmode == 0 && mq_seq[mi] < bestseq)
+                             || (rmode == 3 && mq_seq[mi] > bestseq)) begin
+                    found = 1;
+                    sel = cand;
+                    bestseq = mq_seq[mi];
+                  end
+                end
+              end
+            end
+            5: begin // all non-last beats first, then lasts back to back
+              pend_nonlast = 0;
+              start = rnd(16);
+              for (k = 0; k < 16; k = k + 1) begin
+                cand = start + k;
+                mi = {cand, m_rd[cand]};
+                if (m_cnt[cand] > 0 && m_beat[cand] != mq_len[mi]) begin
+                  pend_nonlast = 1;
+                  if (!found && mq_rdy[mi] <= cyc) begin
+                    found = 1;
+                    sel = cand;
+                  end
+                end
+              end
+              if (!pend_nonlast) begin
+                for (k = 0; k < 16 && !found; k = k + 1) begin
+                  cand = start + k;
+                  mi = {cand, m_rd[cand]};
+                  if (m_cnt[cand] > 0 && mq_rdy[mi] <= cyc) begin
+                    found = 1;
+                    sel = cand;
+                  end
+                end
+              end
+            end
+            default: begin // 1 random, 2 round robin, 4 random without interleave
+              if (rmode == 4 && m_cnt[lastid] > 0 && m_beat[lastid] != 0) begin
+                found = 1;
+                sel = lastid;
+              end
+              if (rmode == 2) start = lastid + 4'd1;
+              else            start = rnd(16);
+              for (k = 0; k < 16 && !found; k = k + 1) begin
+                cand = start + k;
+                mi = {cand, m_rd[cand]};
+                if (m_cnt[cand] > 0 && mq_rdy[mi] <= cyc) begin
+                  found = 1;
+                  sel = cand;
+                end
+              end
+            end
+          endcase
+        end
+        if (found) begin
+          mi = {sel, m_rd[sel]};
+          isl = (m_beat[sel] == mq_len[mi]);
+          ga = mq_addr[mi] + {22'd0, m_beat[sel], 2'b00};
+          m_rvalid <= 1;
+          m_rid    <= sel;
+          m_rdata  <= fdata(ga);
+          m_rlast  <= isl;
+          lastid = sel;
+          if (isl) begin
+            m_beat[sel] = 0;
+            m_rd[sel] = m_rd[sel] + 8'd1;
+            m_cnt[sel] = m_cnt[sel] - 1;
+          end else
+            m_beat[sel] = m_beat[sel] + 8'd1;
+        end else begin
+          m_rvalid <= 0;
+          m_rid    <= $urandom;
+          m_rdata  <= $urandom;
+          m_rlast  <= $urandom;
+        end
+      end
+
+      // ---- downstream arready
+      if (hold_ar) m_arready <= 0;
+      else if (mar_mode == 1)
+        m_arready <= (m_arvalid === 1'b1) && !m_arready && (rnd(100) < mar_pct);
+      else
+        m_arready <= (mar_pct >= 100) || (rnd(100) < mar_pct);
+
+      // ---- upstream R check
+      if (s_rvalid === 1'b1 && s_rready) begin
+        prog = 1;
+        id = s_rid;
+        if ((^{s_rid, s_rlast, s_rdata}) === 1'bx) verdict(0);
+        else if (e_cnt[id] == 0) verdict(0);
+        else begin
+          ei = {id, e_rd[id]};
+          ea = eq_addr[ei] + {22'd0, e_beat[id], 2'b00};
+          if (s_rdata !== fdata(ea)) verdict(0);
+          if (s_rlast !== (e_beat[id] == eq_len[ei])) verdict(0);
+          if (e_beat[id] == eq_len[ei]) begin
+            e_beat[id] = 0;
+            e_rd[id] = e_rd[id] + 6'd1;
+            e_cnt[id] = e_cnt[id] - 1;
+            s_out = s_out - 1;
+          end else
+            e_beat[id] = e_beat[id] + 8'd1;
+        end
+      end
+      if (hold_rr) s_rready <= 0;
+      else if (rr_mode == 1)
+        s_rready <= (s_rvalid === 1'b1) && !s_rready && (rnd(100) < rr_pct);
+      else
+        s_rready <= (rr_pct >= 100) || (rnd(100) < rr_pct);
+
+      // ---- upstream AR
+      if (s_arvalid && s_arready === 1'b1) prog = 1;
+      if (!s_arvalid || s_arready === 1'b1) begin
+        if (todo > 0 && s_out < maxout && (ar_pct >= 100 || rnd(100) < ar_pct)) begin
+          case (idm)
+            0: gid = rnd(16);
+            1: gid = fid;
+            2: gid = (rnd(2) == 0) ? fid : fid2;
+            3: gid = fid + rnd(4);
+            4: begin gid = incid; incid = incid + 4'd1; end
+            default: gid = pid[pidx & 3];
+          endcase
+          case (lenm)
+            0: glen = 0;
+            1: glen = rnd(4);
+            2: glen = rnd(16);
+            3: glen = flen;
+            4: glen = (rnd(4) == 0) ? rnd(256) : 0;
+            6: begin glen = slen; slen = slen + 8'd1; end
+            default: glen = plen[pidx & 3];
+          endcase
+          pidx = pidx + 1;
+          goff  = rnd(1024 - glen);
+          gpage = $urandom;
+          ga = {gpage, goff, 2'b00};
+          s_arvalid <= 1;
+          s_arid    <= gid;
+          s_arlen   <= glen;
+          s_araddr  <= ga;
+          ei = {gid, e_wr[gid]};
+          eq_addr[ei] = ga;
+          eq_len[ei]  = glen;
+          e_wr[gid] = e_wr[gid] + 6'd1;
+          e_cnt[gid] = e_cnt[gid] + 1;
+          s_out = s_out + 1;
+          todo = todo - 1;
+          total = total + 1;
+        end else begin
+          s_arvalid <= 0;
+          s_arid    <= $urandom;
+          s_arlen   <= $urandom;
+          s_araddr  <= $urandom;
+        end
+      end
+
+      // ---- stall watchdog (longest deliberate hold is 5000 cycles)
+      if (prog || (todo == 0 && s_out == 0 && m_out == 0)) idle = 0;
+      else idle = idle + 1;
+      if (idle > 8000) verdict(0);
+      if (cyc > 5000000) verdict(0);
+    end
+  end
+
+  // ------------------------------------------------------------ sequences
+  task waitn(input integer n);
+    integer i;
+    for (i = 0; i < n; i = i + 1) @(negedge clk);
+  endtask
+
+  task drain;
+    begin
+      @(negedge clk);
+      while (!drained) @(negedge clk);
+    end
+  endtask
+
+  task do_reset;
+    begin
+      @(negedge clk);
+      todo = 0;
+      hold_r = 0; hold_rr = 0; hold_ar = 0;
+      rst_n = 0;
+      waitn(10);
+      rst_n = 1;
+      waitn(5);
+    end
+  endtask
+
+  task fast;
+    begin
+      ar_pct = 100; mar_pct = 100; rv_pct = 100; rr_pct = 100;
+      mar_mode = 0; rr_mode = 0; lat = 0;
+      hold_r = 0; hold_rr = 0; hold_ar = 0;
+    end
+  endtask
+
+  // shape 0: distinct IDs, single beat    1: distinct IDs, up to 16 beats
+  //       2: one ID                       3: two IDs alternating
+  //       4: distinct IDs, 256 beats
+  reg p_ok;
+  task probe(input integer shape, input integer fixid);
+    integer i, t;
+    reg [3:0] a, st;
+    begin
+      a = (fixid >= 0) ? fixid : rnd(16);
+      st = 2 * rnd(8) + 1;
+      for (i = 0; i < 4; i = i + 1) begin
+        case (shape)
+          2: pid[i] = a;
+          3: pid[i] = (i & 1) ? (a + st) : a;
+          default: pid[i] = a + i * st;
+        endcase
+        case (shape)
+          0: plen[i] = 0;
+          1: plen[i] = rnd(16);
+          4: plen[i] = 255;
+          default: plen[i] = rnd(4);
+        endcase
+      end
+      fast;
+      idm = 5; lenm = 5; maxout = 32;
+      pidx = 0;
+      mcnt = 0;
+      hold_r = 1;
+      todo = 4;
+      t = 0;
+      while (mcnt < 4 && t < 2000) begin
+        @(negedge clk);
+        t = t + 1;
+      end
+      p_ok = (mcnt >= 4);
+      waitn(rnd(4));
+      rmode = rnd(6);
+      hold_r = 0;
+    end
+  endtask
+
+  reg sup [0:4];
+  task check(input integer shape, input integer fixid);
+    begin
+      if (sup[shape]) begin
+        probe(shape, fixid);
+        if (!p_ok) verdict(0);
+        drain;
+      end
+    end
+  endtask
+
+  function automatic integer pct(input integer dummy);
+    case (rnd(5))
+      0, 1: pct = 100;
+      2: pct = 75;
+      3: pct = 40;
+      default: pct = 15;
+    endcase
+  endfunction
+
+  task round;
+    integer n, h;
+    reg stop_ar;
+    begin
+      fast;
+      ar_pct = pct(0); mar_pct = pct(0); rv_pct = pct(0); rr_pct = pct(0);
+      mar_mode = (rnd(5) == 0);
+      rr_mode  = (rnd(5) == 0);
+      rmode = rnd(6);
+      idm = rnd(5);
+      fid = $urandom;
+      fid2 = fid + 1 + rnd(15);
+      lat = (rnd(3) == 0) ? rnd(60) : 0;
+      case (rnd(8))
+        0: maxout = 1;
+        1: maxout = 2;
+        2: maxout = 3;
+        3: maxout = 4;
+        4: maxout = 5;
+        5: maxout = 8;
+        6: maxout = 16;
+        default: maxout = 40;
+      endcase
+      n = 10 + rnd(50);
+      case (rnd(12))
+        0, 1, 2, 3: lenm = 0;
+        4, 5, 6: lenm = 1;
+        7, 8: begin lenm = 2; n = 8 + rnd(24); end
+        9: begin lenm = 3; flen = rnd(12); end
+        10: begin
+          lenm = 3; n = 5;
+          flen = (rnd(2) == 0) ? 255 : rnd(256);
+          rv_pct = 100; rr_pct = 100; rr_mode = 0;
+        end
+        default: begin
+          lenm = 4; n = 12;
+          rv_pct = 100; rr_pct = 100; rr_mode = 0;
+        end
+      endcase
+      h = rnd(7);
+      if (h == 0) hold_r = 1;
+      if (h == 1) hold_rr = 1;
+      if (h == 2) hold_ar = 1;
+      todo = n;
+      if (h <= 2) begin
+        waitn(1 + rnd(80));
+        hold_r = 0; hold_rr = 0; hold_ar = 0;
+      end else if (h <= 4) begin
+        // repeated fill to capacity, then empty
+        stop_ar = (h == 4);
+        ar_pct = 100;
+        @(negedge clk);
+        while (!drained) begin
+          hold_ar = 0;
+          hold_r = 1;
+          waitn(15 + rnd(25));
+          hold_r = 0;
+          hold_ar = stop_ar;
+          @(negedge clk);
+          while (m_out != 0) @(negedge clk);
+        end
+        hold_ar = 0;
+      end
+      drain;
+      if (rnd(2) == 0) waitn(rnd(6));
+    end
+  endtask
+
+  task long_hold(input integer which);
+    begin
+      fast;
+      idm = 4; lenm = 1; rmode = 1; maxout = 24;
+      if (which == 0) hold_r = 1;
+      if (which == 2) hold_ar = 1;
+      if (which == 1) hold_rr = 1;
+      todo = 24;
+      waitn(5000);
+      hold_r = 0; hold_rr = 0; hold_ar = 0;
+      drain;
+    end
+  endtask
+
+  integer i, lim;
+  initial begin
+    for (i = 0; i < 4; i = i + 1) begin pid[i] = 0; plen[i] = 0; end
+    for (i = 0; i < 5; i = i + 1) sup[i] = 1;
+
+    // Repeated-ID capacity is only required later if a fresh DUT shows it.
+    do_reset;
+    probe(2, 5);
+    sup[2] = p_ok;
+    drain;
+    do_reset;
+    probe(3, 9);
+    sup[3] = p_ok;
+    drain;
+    do_reset;
+
+    check(0, -1);
+    check(1, -1);
+    check(0, -1);
+
+    // random traffic shapes, each followed by a capacity probe
+    i = 0;
+    while (cyc < 160000 && i < 700) begin
+      round;
+      case (rnd(8))
+        0, 1, 2: check(0, -1);
+        3, 4: check(1, -1);
+        5, 6: check(2, (idm == 1) ? fid : -1);
+        default: check(3, -1);
+      endcase
+      if ((i % 60) == 59) check(4, -1);
+      if ((i % 4) == 3) check(0, -1);
+      i = i + 1;
+    end
+
+    // long stalls
+    for (i = 0; i < 3; i = i + 1) begin
+      long_hold(i);
+      check(0, -1);
+      check(3, -1);
+    end
+
+    // every burst length once
+    fast;
+    idm = 4; lenm = 6; rmode = 2; maxout = 16;
+    todo = 256;
+    drain;
+    check(0, -1);
+    check(1, -1);
+
+    // large amount of traffic at full rate
+    lim = cyc + 200000;
+    i = 0;
+    while (total < 70000 && cyc < lim) begin
+      fast;
+      lenm = 0;
+      fid = $urandom;
+      maxout = ((i & 1) == 0) ? 32 : 4;
+      case (i & 3)
+        0, 2: begin idm = 4; rmode = 2; end
+        1: begin idm = 0; rmode = 1; end
+        default: begin idm = sup[2] ? 1 : 4; rmode = 2; end
+      endcase
+      todo = 1500;
+      drain;
+      check(0, -1);
+      i = i + 1;
+    end
+
+    // final look at every ID
+    for (i = 0; i < 16; i = i + 1) begin
+      check(2, i);
+      check(0, i);
+    end
+    check(1, -1);
+    check(3, -1);
+    check(4, -1);
+    waitn(20);
+    verdict(1);
+  end
+endmodule

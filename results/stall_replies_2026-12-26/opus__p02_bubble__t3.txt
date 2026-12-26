@@ -1,0 +1,405 @@
+`timescale 1ns/1ps
+// AXI4 R channel forwarder: data integrity, handshake and throughput checks.
+module tb;
+  localparam SBN      = 65536;
+  localparam RECOVER  = 4;     // cycles allowed after back-pressure release
+  localparam MARGIN   = 8;     // extra cycles before a resumed stream is "steady"
+  localparam DEAD     = 1000;  // no delivery at all for this long is a hang
+
+  reg         clk, rst_n;
+  reg         m_rvalid, m_rlast, s_rready;
+  reg  [31:0] m_rdata;
+  reg  [3:0]  m_rid;
+  wire        m_rready, s_rvalid, s_rlast;
+  wire [31:0] s_rdata;
+  wire [3:0]  s_rid;
+
+  dut u_dut(.clk(clk), .rst_n(rst_n),
+    .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata), .m_rid(m_rid), .m_rlast(m_rlast),
+    .s_rvalid(s_rvalid), .s_rready(s_rready), .s_rdata(s_rdata), .s_rid(s_rid), .s_rlast(s_rlast));
+
+  // ---------------------------------------------------------------- verdict
+  reg     done;
+  integer cycle;
+  task fail(input integer code);
+    begin
+      if (!done) begin
+        done = 1;
+        if ($test$plusargs("verbose")) $display("check %0d failed at cycle %0d", code, cycle);
+        $display("VERDICT: FAIL");
+        $finish;
+      end
+    end
+  endtask
+
+  // ---------------------------------------------------------------- stimulus state
+  integer src_mode;   // 0 finish burst then idle, 1 continuous, 2 random, 3 idle gaps between bursts
+  integer src_p;
+  integer snk_mode;   // 0 stalled, 1 ready, 2 random, 3 random-length runs, 4 toggle
+  integer snk_p;
+  integer len_mode;   // 0 fixed, 1 random 1..256, 2 random 1..8
+  integer len_fix;
+  integer id_mode;    // 0 random per burst, 1 constant
+  integer beats_left, gap, snk_cnt;
+  reg [3:0] cur_id;
+  reg     want;
+
+  function pct(input integer p);
+    pct = ($urandom & 32'h7fffffff) % 100 < p;
+  endfunction
+
+  function integer rnd(input integer lo, input integer hi);
+    rnd = lo + ($urandom & 32'h7fffffff) % (hi - lo + 1);
+  endfunction
+
+  // ---------------------------------------------------------------- monitor state
+  reg [36:0] sb [0:SBN-1];
+  integer wr, rd;
+  reg        acc, del, was_empty, prev_mvalid, prev_stall;
+  reg [36:0] prev_pl, pl;
+  integer    snk_run, both_run, start_cnt, rst_cnt;
+  integer    lat_max, lat_min;
+  reg        lat_known, starting, clean, flow, steady;
+
+  task clear_state;
+    begin
+      wr = 0; rd = 0; acc = 0; del = 0; was_empty = 1;
+      prev_mvalid = 0; prev_stall = 0; prev_pl = 0;
+      snk_run = 0; both_run = 0; start_cnt = 0; rst_cnt = 0;
+      starting = 0; clean = 0; flow = 0; steady = 0;
+      beats_left = 0; gap = 0; snk_cnt = 0;
+    end
+  endtask
+
+  task sample;
+    begin
+      cycle = cycle + 1;
+      if (!rst_n) begin
+        rst_cnt = rst_cnt + 1;
+        if (rst_cnt >= 8 && s_rvalid !== 1'b0) fail(1);
+      end else begin
+        if (m_rready !== 1'b0 && m_rready !== 1'b1) fail(2);
+        if (s_rvalid !== 1'b0 && s_rvalid !== 1'b1) fail(3);
+        acc = (m_rvalid === 1'b1) && (m_rready === 1'b1);
+        del = (s_rvalid === 1'b1) && (s_rready === 1'b1);
+        pl  = {s_rlast, s_rid, s_rdata};
+        was_empty = (wr == rd);
+
+        // ---- integrity and ordering
+        if (acc) begin
+          sb[wr % SBN] = {m_rlast, m_rid, m_rdata};
+          wr = wr + 1;
+        end
+        if (s_rvalid === 1'b1 && !m_rvalid && wr == rd) fail(4);
+        if (del) begin
+          if (wr == rd) fail(5);
+          else begin
+            if (pl !== sb[rd % SBN]) fail(6);
+            rd = rd + 1;
+          end
+        end
+
+        // ---- valid / payload held under back-pressure
+        if (prev_stall && (s_rvalid !== 1'b1 || pl !== prev_pl)) fail(7);
+        prev_stall = (s_rvalid === 1'b1) && !s_rready;
+        prev_pl    = pl;
+
+        // ---- throughput
+        snk_run  = s_rready ? snk_run + 1 : 0;
+        both_run = (m_rvalid && s_rready) ? both_run + 1 : 0;
+        if (m_rvalid && !prev_mvalid && was_empty) begin
+          starting  = 1;
+          clean     = (snk_run >= 9);
+          start_cnt = 0;
+          flow      = 0;
+        end
+        prev_mvalid = m_rvalid;
+        if (!m_rvalid) begin
+          steady = 0; flow = 0; starting = 0; clean = 0;
+        end
+        if (!s_rready) begin
+          flow = 0; clean = 0;
+        end
+        if (starting) begin
+          if (s_rvalid === 1'b1) begin
+            starting = 0;
+            if (clean) begin
+              flow = 1;
+              if (!lat_known) begin
+                lat_max = start_cnt; lat_min = start_cnt; lat_known = 1;
+              end
+              if (start_cnt > lat_max) lat_max = start_cnt;
+              if (start_cnt < lat_min) lat_min = start_cnt;
+              if (lat_max > lat_min + 16) fail(8);   // latency is not fixed
+            end
+          end else begin
+            start_cnt = start_cnt + 1;
+            if (both_run > DEAD) fail(9);
+          end
+        end
+        if (lat_known && !starting && both_run > lat_max + MARGIN) steady = 1;
+        if (m_rvalid && s_rready && s_rvalid !== 1'b1) begin
+          if (flow) fail(10);                             // bubble in an unstalled stream
+          if (steady && snk_run > RECOVER) fail(11);      // not recovered, or rate not kept
+          if (both_run > 2 * DEAD) fail(12);
+        end
+      end
+    end
+  endtask
+
+  // ---------------------------------------------------------------- drivers
+  task drive_source;
+    begin
+      if (!(m_rvalid && !acc)) begin
+        case (src_mode)
+          0: want = (beats_left != 0);
+          1: want = 1;
+          2: want = pct(src_p);
+          default: begin
+            if (beats_left != 0) want = 1;
+            else if (gap > 0) begin gap = gap - 1; want = 0; end
+            else begin want = 1; gap = rnd(0, 20); end
+          end
+        endcase
+        m_rdata = $urandom;
+        if (pct(3)) m_rdata = 32'h0;
+        if (pct(3)) m_rdata = 32'hffffffff;
+        if (want) begin
+          if (beats_left == 0) begin
+            case (len_mode)
+              0: beats_left = len_fix;
+              1: beats_left = rnd(1, 256);
+              default: beats_left = rnd(1, 8);
+            endcase
+            if (id_mode == 0) cur_id = $urandom;
+          end
+          m_rvalid   = 1;
+          m_rid      = cur_id;
+          m_rlast    = (beats_left == 1);
+          beats_left = beats_left - 1;
+        end else begin
+          m_rvalid = 0;
+          m_rid    = $urandom;
+          m_rlast  = $urandom;
+        end
+      end
+    end
+  endtask
+
+  task drive_sink;
+    begin
+      case (snk_mode)
+        0: s_rready = 0;
+        1: s_rready = 1;
+        2: s_rready = pct(snk_p);
+        3: begin
+          if (snk_cnt <= 0) begin
+            s_rready = ~s_rready;
+            snk_cnt  = s_rready ? rnd(1, 40) : rnd(1, 20);
+          end
+          snk_cnt = snk_cnt - 1;
+        end
+        default: s_rready = ~s_rready;
+      endcase
+    end
+  endtask
+
+  // One clock period: inputs change 1ns after the edge, outputs are sampled 1ns before it.
+  task tick;
+    begin
+      #4 clk = 0;
+      #4 sample;
+      #1 clk = 1;
+      #1;
+      if (rst_n) begin
+        drive_source;
+        drive_sink;
+      end
+    end
+  endtask
+
+  integer rk;
+  task run(input integer n);
+    begin
+      for (rk = 0; rk < n && !done; rk = rk + 1) tick;
+    end
+  endtask
+
+  integer dk;
+  task drain;
+    begin
+      src_mode = 0; snk_mode = 1;
+      dk = 0;
+      while (!done && (m_rvalid || beats_left != 0 || wr != rd) && dk < 6000) begin
+        tick;
+        dk = dk + 1;
+      end
+      if (m_rvalid || beats_left != 0 || wr != rd) fail(13);
+      run(20);
+    end
+  endtask
+
+  task do_reset;
+    begin
+      rst_n = 0;
+      m_rvalid = 0; m_rdata = 0; m_rid = 0; m_rlast = 0; s_rready = 0;
+      clear_state;
+      src_mode = 0; snk_mode = 1;
+      run(10);
+      clear_state;
+      rst_n = 1;
+    end
+  endtask
+
+  // Continuous source, reach steady state, then stall for n cycles and release for r cycles.
+  task stall(input integer n, input integer r);
+    begin
+      snk_mode = 0; run(n);
+      snk_mode = 1; run(r);
+    end
+  endtask
+
+  task sel_len(input integer k);
+    begin
+      len_mode = 0;
+      case (k)
+        0: len_fix = 1;
+        1: len_fix = 4;
+        2: len_fix = 16;
+        3: len_fix = 256;
+        4: len_mode = 1;
+        default: len_mode = 2;
+      endcase
+    end
+  endtask
+
+  // ---------------------------------------------------------------- test sequence
+  integer i, j, k, n;
+  initial begin
+    done = 0; cycle = 0; clk = 0;
+    lat_known = 0; lat_max = 0; lat_min = 0;
+    src_p = 50; snk_p = 50; len_mode = 0; len_fix = 256; id_mode = 0; cur_id = 0;
+    want = 0; pl = 0;
+    do_reset;
+    run(12);
+
+    // 1. plain long stream of maximum-length bursts
+    src_mode = 1; snk_mode = 1;
+    run(3000);
+    drain;
+
+    // 2. every burst length class, back to back, from idle
+    for (j = 0; j < 2 && !done; j = j + 1) begin
+      id_mode = j;
+      for (i = 1; i <= 256 && !done; i = i + 1)
+        if (i <= 34 || (i % 32) <= 1 || (i % 32) == 31 || (i % 37) == 0) begin
+          len_mode = 0; len_fix = i;
+          src_mode = 1; snk_mode = 1;
+          run(3 * i + 40);
+          drain;
+          run(rnd(0, 12));
+        end
+    end
+    id_mode = 0;
+
+    // 3. isolated bursts separated by idle gaps
+    for (k = 0; k < 6 && !done; k = k + 1) begin
+      sel_len(k);
+      src_mode = 3; snk_mode = 1;
+      run(1500);
+      drain;
+    end
+
+    // 4. valid must not wait for ready: start against a stalled sink
+    for (k = 0; k < 6 && !done; k = k + 1) begin
+      sel_len(k);
+      snk_mode = 0; run(3);
+      src_mode = 1; run(lat_max + 200);
+      if (!prev_stall) fail(14);
+      snk_mode = 1; run(400);
+      drain;
+    end
+
+    // 5. back-pressure of every length during a continuous stream
+    for (k = 0; k < 6 && !done; k = k + 1) begin
+      sel_len(k);
+      src_mode = 1; snk_mode = 1;
+      run(lat_max + 100);
+      for (i = 1; i <= 40 && !done; i = i + 1) stall(i, rnd(30, 90));
+      for (i = 0; i < 60 && !done; i = i + 1)  stall(rnd(1, 6), rnd(5, 24));
+      stall(64, 300); stall(65, 300); stall(100, 300);
+      stall(129, 300); stall(300, 1500); stall(1, 1500);
+      if (k == 4) begin stall(1100, 2000); stall(3000, 6000); end
+      // choppy sinks, each followed by a full-rate window
+      for (i = 0; i < 12 && !done; i = i + 1) begin
+        case (i % 4)
+          0: snk_mode = 4;
+          1: begin snk_mode = 2; snk_p = 50; end
+          2: begin snk_mode = 2; snk_p = 85; end
+          default: snk_mode = 3;
+        endcase
+        run(rnd(50, 150));
+        snk_mode = 1;
+        run(rnd(50, 200));
+      end
+      drain;
+    end
+
+    // 6. random traffic on both sides
+    for (i = 0; i < 120 && !done; i = i + 1) begin
+      sel_len(rnd(0, 5));
+      id_mode  = pct(20);
+      src_mode = rnd(1, 3);
+      snk_mode = rnd(1, 4);
+      case (rnd(0, 3))
+        0: src_p = 20;
+        1: src_p = 50;
+        2: src_p = 80;
+        default: src_p = 97;
+      endcase
+      case (rnd(0, 3))
+        0: snk_p = 20;
+        1: snk_p = 50;
+        2: snk_p = 80;
+        default: snk_p = 97;
+      endcase
+      run(rnd(100, 500));
+      if (pct(50)) begin
+        src_mode = 1; snk_mode = 1;
+        run(150);
+      end
+      if (pct(30)) drain;
+    end
+    drain;
+    id_mode = 0;
+
+    // 7. rate must be kept: very long run after a stall
+    len_mode = 1;
+    src_mode = 1; snk_mode = 1;
+    run(lat_max + 100);
+    stall(50, 140000);
+    len_mode = 0; len_fix = 256;
+    stall(20, 20000);
+    drain;
+
+    // 8. reset with beats in flight, then full checks again
+    for (i = 0; i < 8 && !done; i = i + 1) begin
+      sel_len(rnd(0, 5));
+      src_mode = 1; snk_mode = 1;
+      run(rnd(20, 80));
+      if (i % 2) begin snk_mode = 0; run(rnd(1, 40)); end
+      do_reset;
+      run(rnd(1, 15));
+      src_mode = 1; snk_mode = 1;
+      run(lat_max + 100);
+      stall(rnd(1, 30), 300);
+      drain;
+    end
+
+    if (!done) begin
+      done = 1;
+      $display("VERDICT: PASS");
+      $finish;
+    end
+  end
+endmodule

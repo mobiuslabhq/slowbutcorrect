@@ -1,0 +1,395 @@
+`timescale 1ns/1ns
+// Write-throughput checker: monitors run on every cycle, stimulus covers all
+// AW/W orderings, back-pressure patterns and long B stalls.
+module tb;
+  localparam integer BIG       = 1 << 28;
+  localparam integer W_RECOVER = 4;    // recovery cycles allowed on W
+  localparam integer AW_LIMIT  = 40;   // generous AW forwarding latency
+  localparam integer MIN_OUT   = 4;    // addresses that must be accepted with no B
+
+  // generator indices
+  localparam integer G_AWV = 0, G_WV = 1, G_AWR = 2, G_WR = 3, G_BV = 4, G_BR = 5;
+
+  reg clk, rst_n;
+  reg s_awvalid;  wire s_awready;  reg [7:0] s_awlen;
+  wire m_awvalid; reg m_awready;   wire [7:0] m_awlen;
+  reg s_wvalid;   wire s_wready;   reg [31:0] s_wdata;  reg s_wlast;
+  wire m_wvalid;  reg m_wready;    wire [31:0] m_wdata; wire m_wlast;
+  reg m_bvalid;   wire m_bready;   wire s_bvalid;       reg s_bready;
+
+  dut u_dut(
+    .clk(clk), .rst_n(rst_n),
+    .s_awvalid(s_awvalid), .s_awready(s_awready), .s_awlen(s_awlen),
+    .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awlen(m_awlen),
+    .s_wvalid(s_wvalid), .s_wready(s_wready), .s_wdata(s_wdata), .s_wlast(s_wlast),
+    .m_wvalid(m_wvalid), .m_wready(m_wready), .m_wdata(m_wdata), .m_wlast(m_wlast),
+    .m_bvalid(m_bvalid), .m_bready(m_bready), .s_bvalid(s_bvalid), .s_bready(s_bready));
+
+  reg failed;
+
+  // burst bookkeeping
+  reg [7:0] lens [0:65535];
+  integer gen_i, len_mode;
+  integer aw_i;             // AW accepted at s
+  integer w_i, w_b;         // W burst / beat at s
+  integer m_aw;             // AW accepted at m
+  integer mw_i, mw_b;       // W burst / beat at m
+  integer s_beats, m_beats;
+  integer bm_cnt, bs_cnt;   // B accepted at m side / delivered at s side
+  integer lim_aw, lim_w;    // absolute burst limits
+  integer aw_lead, w_lead;  // relative ordering limits
+
+  // monitors
+  integer w_streak, aw_stall, out_pre;
+  reg aw_pend;
+
+  // on/off run-length generators
+  integer on [0:5];
+  integer rem [0:5];
+  integer onm [0:5];
+  integer offm [0:5];
+
+  reg h_aws, h_awm, h_ws, h_wm, h_bm, h_bs;
+  integer k, elig;
+
+  function integer rnd(input integer n);
+    reg [31:0] r;
+    begin
+      r = $urandom;
+      r = r >> 1;
+      rnd = r % n;
+    end
+  endfunction
+
+  function [31:0] fdata(input integer i, input integer b);
+    reg [31:0] ui, ub;
+    begin
+      ui = i;
+      ub = b;
+      fdata = (ui * 32'h9E3779B1) ^ (ub * 32'h01000193);
+    end
+  endfunction
+
+  task gen_len;
+    integer v;
+    begin
+      case (len_mode)
+        0: v = 0;
+        1: v = rnd(2);
+        2: v = rnd(4);
+        3: v = rnd(16);
+        4: v = 3;
+        5: v = (rnd(4) == 0) ? rnd(64) : 0;
+        6: v = rnd(256);
+        default: v = 255;
+      endcase
+      lens[gen_i % 65536] = v;
+      gen_i = gen_i + 1;
+    end
+  endtask
+
+  task cyc;
+    begin
+      // ---- drive (just after previous posedge) ----
+      while (gen_i <= aw_i || gen_i <= w_i) gen_len;
+      for (k = 0; k < 6; k = k + 1) begin
+        if (onm[k] == 0) begin
+          on[k] = 0; rem[k] = 0;
+        end else if (rem[k] <= 1) begin
+          if (on[k] != 0 && offm[k] != 0) begin
+            on[k] = 0; rem[k] = 1 + rnd(offm[k]);
+          end else begin
+            on[k] = 1; rem[k] = 1 + rnd(onm[k]);
+          end
+        end else rem[k] = rem[k] - 1;
+      end
+
+      if (!s_awvalid) begin
+        if (on[G_AWV] != 0 && aw_i < lim_aw && (aw_i - w_i) < aw_lead) begin
+          s_awvalid = 1;
+          s_awlen   = lens[aw_i % 65536];
+        end else s_awlen = $urandom;
+      end
+      if (!s_wvalid) begin
+        if (on[G_WV] != 0 &&
+            (w_b != 0 || (w_i < lim_w && (w_i - aw_i) < w_lead))) begin
+          s_wvalid = 1;
+          s_wdata  = fdata(w_i, w_b);
+          s_wlast  = (w_b == lens[w_i % 65536]);
+        end else begin
+          s_wdata = $urandom;
+          s_wlast = $urandom;
+        end
+      end
+      elig = (m_aw < mw_i) ? m_aw : mw_i;
+      if (!m_bvalid && on[G_BV] != 0 && elig > bm_cnt) m_bvalid = 1;
+      m_awready = (on[G_AWR] != 0);
+      m_wready  = (on[G_WR]  != 0);
+      s_bready  = (on[G_BR]  != 0);
+
+      #4 clk = 0;
+      #4;
+      // ---- sample (everything settled, just before posedge) ----
+      h_aws = s_awvalid && (s_awready === 1'b1);
+      h_ws  = s_wvalid  && (s_wready  === 1'b1);
+      h_bm  = m_bvalid  && (m_bready  === 1'b1);
+      h_awm = m_awready && (m_awvalid === 1'b1);
+      h_wm  = m_wready  && (m_wvalid  === 1'b1);
+      h_bs  = s_bready  && (s_bvalid  === 1'b1);
+      out_pre = m_aw - bs_cnt;
+      aw_pend = s_awvalid || (aw_i > m_aw);
+
+      // requirement 1: full W rate after recovery
+      if (s_wvalid && m_wready) w_streak = w_streak + 1;
+      else w_streak = 0;
+      if (w_streak > W_RECOVER && !h_wm) failed = 1;
+
+      // requirement 2: addresses move while fewer than 4 are outstanding
+      if (h_awm || !aw_pend || out_pre >= MIN_OUT) aw_stall = 0;
+      else if (m_awready) aw_stall = aw_stall + 1;
+      if (aw_stall > AW_LIMIT) failed = 1;
+
+      // forwarding integrity
+      if (h_aws) aw_i = aw_i + 1;
+      if (h_awm) begin
+        if (m_aw >= aw_i) failed = 1;
+        else if (m_awlen !== lens[m_aw % 65536]) failed = 1;
+        m_aw = m_aw + 1;
+      end
+      if (h_ws) begin
+        s_beats = s_beats + 1;
+        if (w_b == lens[w_i % 65536]) begin
+          w_i = w_i + 1; w_b = 0;
+        end else w_b = w_b + 1;
+      end
+      if (h_wm) begin
+        if (m_beats >= s_beats) failed = 1;
+        else begin
+          if (m_wdata !== fdata(mw_i, mw_b)) failed = 1;
+          if (m_wlast !== (mw_b == lens[mw_i % 65536])) failed = 1;
+        end
+        m_beats = m_beats + 1;
+        if (mw_b == lens[mw_i % 65536]) begin
+          mw_i = mw_i + 1; mw_b = 0;
+        end else mw_b = mw_b + 1;
+      end
+      if (h_bm) bm_cnt = bm_cnt + 1;
+      if (h_bs) begin
+        if (bs_cnt >= bm_cnt) failed = 1;
+        bs_cnt = bs_cnt + 1;
+      end
+
+      #1 clk = 1;
+      #1;
+      if (h_aws) s_awvalid = 0;
+      if (h_ws)  s_wvalid  = 0;
+      if (h_bm)  m_bvalid  = 0;
+    end
+  endtask
+
+  task run(input integer n);
+    integer c;
+    begin
+      c = 0;
+      while (c < n && !failed) begin
+        cyc;
+        c = c + 1;
+      end
+    end
+  endtask
+
+  task setg(input integer g, input integer a, input integer b);
+    begin
+      onm[g] = a; offm[g] = b; rem[g] = 0;
+    end
+  endtask
+
+  task all_on;
+    integer g;
+    begin
+      for (g = 0; g < 6; g = g + 1) setg(g, 1, 0);
+    end
+  endtask
+
+  task free_order;
+    begin
+      lim_aw = BIG; lim_w = BIG;
+      aw_lead = 20; w_lead = 40;
+    end
+  endtask
+
+  task drain;
+    integer ca, cw, tgt, c;
+    begin
+      all_on;
+      ca  = aw_i + (s_awvalid ? 1 : 0);
+      cw  = w_i + ((s_wvalid || w_b != 0) ? 1 : 0);
+      tgt = (ca > cw) ? ca : cw;
+      lim_aw = tgt; lim_w = tgt;
+      aw_lead = BIG; w_lead = BIG;
+      c = 0;
+      while (!failed && c < 20000 &&
+             !(aw_i == tgt && w_i == tgt && m_aw == tgt && mw_i == tgt && bs_cnt == tgt)) begin
+        cyc;
+        c = c + 1;
+      end
+      if (c >= 20000) failed = 1;
+      run(6);
+      free_order;
+    end
+  endtask
+
+  // From idle: 4 addresses must go out with no B delivered, then W must stream.
+  task probe(input integer variant);
+    integer c;
+    begin
+      drain;
+      all_on;
+      if (variant & 1) setg(G_BR, 0, 0); else setg(G_BV, 0, 0);
+      if (variant & 2) setg(G_WV, 0, 0);
+      lim_aw = aw_i + 4 + rnd(6);
+      lim_w  = BIG;
+      c = 0;
+      while (!failed && (m_aw - bs_cnt) < MIN_OUT && c < 300) begin
+        cyc;
+        c = c + 1;
+      end
+      if ((m_aw - bs_cnt) < MIN_OUT) failed = 1;
+      setg(G_WV, 1, 0);
+      run(40);
+      drain;
+    end
+  endtask
+
+  // W entirely ahead of its AW
+  task w_first(input integer n, input integer awr_off);
+    begin
+      drain;
+      all_on;
+      if (awr_off) setg(G_AWR, 0, 0); else setg(G_AWV, 0, 0);
+      run(n);
+      drain;
+    end
+  endtask
+
+  task rand_gens;
+    integer g;
+    begin
+      for (g = 0; g < 6; g = g + 1)
+        case (rnd(8))
+          0: if (g == G_WV || g == G_WR) setg(g, 1, 0); else setg(g, 0, 0);
+          1, 2: setg(g, 1, 0);
+          3: setg(g, 1, 1);
+          4: setg(g, 3, 3);
+          5: setg(g, 20, 3);
+          6: setg(g, 40, 40);
+          default: setg(g, 6, 100);
+        endcase
+    end
+  endtask
+
+  task rand_order;
+    begin
+      lim_aw = BIG; lim_w = BIG;
+      case (rnd(8))
+        0, 1: begin aw_lead = 20; w_lead = 40; end
+        2: begin aw_lead = 20; w_lead = 0;  end  // W only after its AW
+        3: begin aw_lead = 0;  w_lead = 40; end  // AW only after its W
+        4: begin aw_lead = -6; w_lead = 40; end  // W several bursts ahead
+        5: begin aw_lead = 1;  w_lead = 1;  end  // near lock-step
+        6: begin aw_lead = 0;  w_lead = 1;  end  // strictly W, AW, W, AW
+        default: begin aw_lead = 5; w_lead = 3; end
+      endcase
+    end
+  endtask
+
+  integer p, q;
+
+  initial begin
+    failed = 0;
+    clk = 1; rst_n = 0;
+    s_awvalid = 0; s_awlen = 0; m_awready = 0;
+    s_wvalid = 0; s_wdata = 0; s_wlast = 0; m_wready = 0;
+    m_bvalid = 0; s_bready = 0;
+    gen_i = 0; len_mode = 2;
+    aw_i = 0; w_i = 0; w_b = 0; m_aw = 0; mw_i = 0; mw_b = 0;
+    s_beats = 0; m_beats = 0; bm_cnt = 0; bs_cnt = 0;
+    w_streak = 0; aw_stall = 0; out_pre = 0; aw_pend = 0;
+    h_aws = 0; h_awm = 0; h_ws = 0; h_wm = 0; h_bm = 0; h_bs = 0;
+    for (p = 0; p < 6; p = p + 1) begin
+      on[p] = 0; rem[p] = 0; onm[p] = 0; offm[p] = 0;
+    end
+    free_order;
+    #1;
+    repeat (5) begin
+      #4 clk = 0;
+      #5 clk = 1;
+      #1;
+    end
+    rst_n = 1;
+    run(3);
+
+    // ---- directed ----
+    for (q = 0; q < 4; q = q + 1) if (!failed) probe(q);
+    for (q = 0; q < 8; q = q + 1) if (!failed) begin
+      len_mode = q;
+      w_first(60, 0);
+      w_first(60, 1);
+      probe(q & 3);
+      all_on;
+      run(700);
+      // B blocked upstream for a long time under full traffic
+      setg(G_BR, 0, 0);
+      run(400);
+      setg(G_BR, 1, 0);
+      run(100);
+      // slave never answers for a long time
+      setg(G_BV, 0, 0);
+      run(400);
+      probe(q & 3);
+    end
+    if (!failed) begin
+      len_mode = 7;
+      w_first(1500, 0);
+      w_first(1500, 1);
+      len_mode = 3;
+      run(5);
+      drain;
+      // very long B stall, then idle, then traffic again
+      all_on;
+      setg(G_BR, 0, 0);
+      run(1500);
+      drain;
+      for (p = 0; p < 6; p = p + 1) setg(p, 0, 0);
+      run(400);
+      all_on;
+      run(3000);
+      probe(0);
+    end
+
+    // ---- random ----
+    for (q = 0; q < 300; q = q + 1) if (!failed) begin
+      len_mode = (rnd(3) == 0) ? rnd(8) : rnd(5);
+      rand_gens;
+      rand_order;
+      run(50 + rnd(400));
+      case (rnd(4))
+        0: probe(rnd(4));
+        1: begin drain; all_on; rand_order; run(100); end
+        2: begin all_on; run(60); end
+        default: ;
+      endcase
+    end
+    if (!failed) begin
+      for (q = 0; q < 4; q = q + 1) if (!failed) probe(q);
+      w_first(60, 0);
+      all_on;
+      run(500);
+      drain;
+    end
+
+    if (failed) $display("VERDICT: FAIL");
+    else        $display("VERDICT: PASS");
+    $finish;
+  end
+endmodule

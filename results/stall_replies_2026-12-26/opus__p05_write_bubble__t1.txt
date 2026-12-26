@@ -1,0 +1,488 @@
+`timescale 1ns/1ps
+// Checks: (1) one W beat per cycle whenever s_wvalid & m_wready (4 recovery cycles),
+// whatever the AW/B channels do; (2) 4 AWs accepted downstream with no B returned;
+// both after many kinds of earlier legal traffic. Also basic forwarding integrity.
+module tb;
+  reg clk = 0;
+  reg rst_n = 0;
+  always #5 clk = ~clk;
+
+  reg         s_awvalid = 0;
+  wire        s_awready;
+  reg  [7:0]  s_awlen = 0;
+  wire        m_awvalid;
+  reg         m_awready = 0;
+  wire [7:0]  m_awlen;
+  reg         s_wvalid = 0;
+  wire        s_wready;
+  reg  [31:0] s_wdata = 0;
+  reg         s_wlast = 0;
+  wire        m_wvalid;
+  reg         m_wready = 0;
+  wire [31:0] m_wdata;
+  wire        m_wlast;
+  reg         m_bvalid = 0;
+  wire        m_bready;
+  wire        s_bvalid;
+  reg         s_bready = 0;
+
+  dut u_dut(.clk(clk), .rst_n(rst_n),
+    .s_awvalid(s_awvalid), .s_awready(s_awready), .s_awlen(s_awlen),
+    .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awlen(m_awlen),
+    .s_wvalid(s_wvalid), .s_wready(s_wready), .s_wdata(s_wdata), .s_wlast(s_wlast),
+    .m_wvalid(m_wvalid), .m_wready(m_wready), .m_wdata(m_wdata), .m_wlast(m_wlast),
+    .m_bvalid(m_bvalid), .m_bready(m_bready), .s_bvalid(s_bvalid), .s_bready(s_bready));
+
+  // ------------------------------------------------------------ verdict
+  reg done = 0;
+  task fail;
+    begin
+      if (!done) begin
+        done = 1;
+        $display("VERDICT: FAIL");
+        $finish;
+      end
+    end
+  endtask
+
+  function integer rnd(input integer n);   // 0..n-1
+    rnd = $urandom % n;
+  endfunction
+
+  // ------------------------------------------------------------ channel gates
+  localparam AW = 0, W = 1, MAW = 2, MW = 3, MB = 4, SB = 5;
+  integer on_max [0:5];
+  integer off_max[0:5];
+  integer gcnt   [0:5];
+  reg [5:0] gate = 0;
+  integer k;
+
+  // on=0: always off.  off=0: always on.  else random run lengths 1..on / 1..off
+  task cfg(input integer ch, input integer on, input integer off);
+    begin
+      on_max[ch]  = on;
+      off_max[ch] = off;
+      gcnt[ch]    = 0;
+    end
+  endtask
+
+  // ------------------------------------------------------------ transactions
+  localparam NT = 32768;
+  reg [7:0] len_mem [0:NT-1];
+  integer tail = 0, aw_tgt = 0, w_tgt = 0;
+  integer aw_idx = 0, w_idx = 0, w_beat = 0;
+  integer aw_s = 0, aw_m = 0, ws = 0, wm = 0, wl_m = 0, b_iss = 0, b_m = 0, b_s = 0;
+  reg [32:0] exp_w [0:65535];
+  integer streak = 0, aw_stall = 0, b_stall = 0;
+  reg h_aws, h_awm, h_ws, h_wm, h_bm, h_bs;
+
+  // ------------------------------------------------------------ monitor + drivers
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      s_awvalid <= #1 0; s_wvalid <= #1 0; m_bvalid <= #1 0;
+      m_awready <= #1 0; m_wready <= #1 0; s_bready <= #1 0;
+    end else begin
+      h_aws = (s_awvalid & s_awready) === 1'b1;
+      h_awm = (m_awvalid & m_awready) === 1'b1;
+      h_ws  = (s_wvalid  & s_wready ) === 1'b1;
+      h_wm  = (m_wvalid  & m_wready ) === 1'b1;
+      h_bm  = (m_bvalid  & m_bready ) === 1'b1;
+      h_bs  = (s_bvalid  & s_bready ) === 1'b1;
+
+      // forwarding integrity
+      if (h_aws) aw_s = aw_s + 1;
+      if (h_awm) begin
+        if (aw_m >= aw_s) fail;
+        else if (m_awlen !== len_mem[aw_m]) fail;
+        aw_m = aw_m + 1;
+      end
+      if (h_ws) begin
+        exp_w[ws & 65535] = {s_wlast, s_wdata};
+        ws = ws + 1;
+      end
+      if (h_wm) begin
+        if (wm >= ws) fail;
+        else if ({m_wlast, m_wdata} !== exp_w[wm & 65535]) fail;
+        wm = wm + 1;
+        if (m_wlast === 1'b1) wl_m = wl_m + 1;
+      end
+      if (h_bm) b_m = b_m + 1;
+      if (h_bs) begin
+        b_s = b_s + 1;
+        if (b_s > b_m) fail;
+      end
+
+      // requirement 1: W throughput
+      if (s_wvalid && m_wready) streak = streak + 1;
+      else streak = 0;
+      if (streak > 4 && !h_wm) fail;
+
+      // requirement 2: fewer than 4 outstanding -> the next AW must get through
+      if ((s_awvalid || aw_s > aw_m) && m_awready && !h_awm && (aw_m - b_s) < 4)
+        aw_stall = aw_stall + 1;
+      else
+        aw_stall = 0;
+      if (aw_stall > 64) fail;
+
+      // B responses must get through when upstream is ready
+      if ((m_bvalid || b_m > b_s) && s_bready && !h_bs) b_stall = b_stall + 1;
+      else b_stall = 0;
+      if (b_stall > 200) fail;
+
+      // gates
+      for (k = 0; k < 6; k = k + 1) begin
+        if (on_max[k] == 0) gate[k] = 0;
+        else if (off_max[k] == 0) gate[k] = 1;
+        else if (gcnt[k] > 0) gcnt[k] = gcnt[k] - 1;
+        else begin
+          gate[k] = ~gate[k];
+          gcnt[k] = gate[k] ? rnd(on_max[k]) : rnd(off_max[k]);
+        end
+      end
+
+      // AW master
+      if (!s_awvalid || h_aws) begin
+        if (gate[AW] && aw_idx < aw_tgt) begin
+          s_awvalid <= #1 1;
+          s_awlen   <= #1 len_mem[aw_idx];
+          aw_idx = aw_idx + 1;
+        end else begin
+          s_awvalid <= #1 0;
+          s_awlen   <= #1 $urandom;
+        end
+      end
+
+      // W master
+      if (!s_wvalid || h_ws) begin
+        if (gate[W] && w_idx < w_tgt) begin
+          s_wvalid <= #1 1;
+          s_wdata  <= #1 $urandom;
+          s_wlast  <= #1 (w_beat == len_mem[w_idx]);
+          if (w_beat == len_mem[w_idx]) begin
+            w_beat = 0;
+            w_idx  = w_idx + 1;
+          end else
+            w_beat = w_beat + 1;
+        end else begin
+          s_wvalid <= #1 0;
+          s_wdata  <= #1 $urandom;
+          s_wlast  <= #1 $urandom;
+        end
+      end
+
+      // B slave: only after both the AW and the last W beat were accepted
+      if (!m_bvalid || h_bm) begin
+        if (gate[MB] && b_iss < aw_m && b_iss < wl_m) begin
+          m_bvalid <= #1 1;
+          b_iss = b_iss + 1;
+        end else
+          m_bvalid <= #1 0;
+      end
+
+      m_awready <= #1 gate[MAW];
+      m_wready  <= #1 gate[MW];
+      s_bready  <= #1 gate[SB];
+    end
+  end
+
+  // ------------------------------------------------------------ helpers
+  task tick(input integer n);
+    integer i;
+    for (i = 0; i < n; i = i + 1) @(negedge clk);
+  endtask
+
+  task all_on;
+    integer i;
+    for (i = 0; i < 6; i = i + 1) cfg(i, 1, 0);
+  endtask
+
+  task add(input integer n, input integer mode);
+    integer i;
+    for (i = 0; i < n; i = i + 1) begin
+      case (mode)
+        0: len_mem[tail] = 0;
+        1: len_mem[tail] = rnd(4);
+        2: len_mem[tail] = rnd(16);
+        3: len_mem[tail] = 255;
+        4: len_mem[tail] = rnd(2) ? rnd(8) : 0;
+        default: len_mem[tail] = 15;
+      endcase
+      tail = tail + 1;
+    end
+  endtask
+
+  task wait_aw(input integer tgt, input integer lim);
+    integer c;
+    begin
+      c = 0;
+      while (aw_m < tgt && !done) begin
+        @(negedge clk);
+        c = c + 1;
+        if (c > lim) fail;
+      end
+    end
+  endtask
+
+  task wait_w(input integer tgt, input integer lim);
+    integer c;
+    begin
+      c = 0;
+      while (wl_m < tgt && !done) begin
+        @(negedge clk);
+        c = c + 1;
+        if (c > lim) fail;
+      end
+    end
+  endtask
+
+  task wait_b(input integer tgt, input integer lim);
+    integer c;
+    begin
+      c = 0;
+      while (b_s < tgt && !done) begin
+        @(negedge clk);
+        c = c + 1;
+        if (c > lim) fail;
+      end
+    end
+  endtask
+
+  task drain;
+    begin
+      all_on;
+      aw_tgt = tail;
+      w_tgt  = tail;
+      wait_b(tail, 100000);
+      if (aw_m != tail || wl_m != tail || wm != ws) fail;
+      tick(1 + rnd(4));
+    end
+  endtask
+
+  // From idle: 4 AWs with no B, then W streaming ahead of AW with B withheld
+  task probe(input integer v);
+    begin
+      drain;
+      cfg(MB, 0, 0);
+      add(4, (v & 4) ? 0 : 4);
+      case (v % 4)
+        0: ;                                   // no W at all yet
+        1: w_tgt = tail;                       // W together with AW
+        2: begin w_tgt = tail; wait_w(tail, 5000); end  // W completely first
+        3: begin cfg(MW, 0, 0); w_tgt = tail; end       // W blocked downstream
+      endcase
+      aw_tgt = tail;
+      wait_aw(tail, 1000);
+      cfg(MW, 1, 0);
+      add(12, (v & 8) ? 0 : 4);
+      w_tgt = tail;                            // 12 more bursts, no AW for them
+      wait_w(tail, 5000);
+      drain;
+    end
+  endtask
+
+  // ------------------------------------------------------------ main sequence
+  integer i, j, n, sk, m, base;
+  initial begin
+    for (i = 0; i < 6; i = i + 1) begin
+      on_max[i] = 0; off_max[i] = 0; gcnt[i] = 0;
+    end
+    tick(5);
+    rst_n = 1;
+    tick(3);
+
+    // fresh DUT
+    for (i = 0; i < 4; i = i + 1) probe(i);
+
+    // continuous streaming, everything ready
+    for (m = 0; m < 6; m = m + 1)
+      if (m != 3) begin
+        add(80, m);
+        drain;
+        probe(m);
+      end
+    add(400, 0);
+    drain;
+    probe(0);
+
+    // AW/W skew in cycles, including the same cycle
+    for (n = 1; n <= 3; n = n + 1)
+      for (sk = -7; sk <= 7; sk = sk + 1) begin
+        drain;
+        add(n, (n == 2) ? 1 : 0);
+        if (sk < 0) begin w_tgt = tail; tick(-sk); aw_tgt = tail; end
+        else begin aw_tgt = tail; tick(sk); w_tgt = tail; end
+        drain;
+        probe(sk + 7 + n);
+      end
+
+    // whole bursts of lead: W first, or AW first
+    for (n = 1; n <= 8; n = n + 1)
+      for (j = 0; j < 2; j = j + 1) begin
+        drain;
+        add(n, j ? 4 : 0);
+        w_tgt = tail;
+        wait_w(tail, 5000);
+        tick(rnd(8));
+        aw_tgt = tail;
+        drain;
+        probe(n + j);
+        if (n <= 4) begin
+          add(n, j ? 4 : 0);
+          aw_tgt = tail;
+          wait_aw(tail, 1000);
+          tick(rnd(8));
+          drain;
+          probe(n + j + 1);
+        end
+      end
+
+    // steady stream with a standing lead of W over AW, or AW over W
+    for (n = 1; n <= 6; n = n + 1) begin
+      drain;
+      add(n, 4);
+      w_tgt = tail;
+      wait_w(tail, 5000);
+      base = tail;
+      add(60, (n & 1) ? 0 : 4);
+      w_tgt = tail;
+      for (i = base - n + 1; i <= tail; i = i + 1) begin
+        aw_tgt = i;
+        tick(1 + rnd(3));
+      end
+      drain;
+      probe(n);
+      if (n <= 4) begin
+        add(n, 4);
+        aw_tgt = tail;
+        wait_aw(tail, 1000);
+        add(60, 4);
+        drain;
+        probe(n + 2);
+      end
+    end
+
+    // s_bready low for a long time, W keeps flowing
+    for (j = 0; j < 3; j = j + 1) begin
+      drain;
+      cfg(SB, 0, 0);
+      add(j == 0 ? 4 : 150, j == 2 ? 0 : 2);
+      aw_tgt = tail;
+      w_tgt  = tail;
+      wait_w(tail, 20000);
+      tick(j == 0 ? 1200 : 300);
+      add(20, 4);
+      w_tgt = tail;
+      wait_w(tail, 5000);
+      drain;
+      probe(j);
+    end
+
+    // B withheld by the slave for a long time
+    cfg(MB, 0, 0);
+    add(100, 4);
+    aw_tgt = tail;
+    w_tgt  = tail;
+    wait_w(tail, 20000);
+    tick(300);
+    add(20, 4);
+    w_tgt = tail;
+    wait_w(tail, 5000);
+    drain;
+    probe(1);
+
+    // m_awready low for a long time, AW waiting, W keeps flowing
+    cfg(MAW, 0, 0);
+    add(60, 4);
+    aw_tgt = tail;
+    w_tgt  = tail;
+    wait_w(tail, 20000);
+    tick(300);
+    add(20, 0);
+    w_tgt = tail;
+    wait_w(tail, 5000);
+    drain;
+    probe(2);
+
+    // maximum-length bursts: W first, AW first, together
+    add(2, 3);
+    w_tgt = tail;
+    wait_w(tail, 5000);
+    drain;
+    probe(0);
+    add(3, 3);
+    aw_tgt = tail;
+    wait_aw(tail, 1000);
+    drain;
+    probe(1);
+    add(4, 3);
+    drain;
+    probe(2);
+
+    // long stalls, then streaming
+    for (j = 0; j < 3; j = j + 1) begin
+      cfg(MW, 0, 0);
+      add(30, 4);
+      w_tgt = tail;
+      if (j != 1) aw_tgt = tail;
+      tick(j == 2 ? 600 : 40);
+      cfg(MW, 1, 0);
+      wait_w(tail, 5000);
+      drain;
+      tick(j == 2 ? 600 : 40);
+      probe(j);
+    end
+
+    // recovery after short and long gaps on s_wvalid and/or m_wready
+    for (j = 1; j <= 3; j = j + 1)
+      for (n = 1; n <= 9; n = n + 4)
+        for (m = 0; m < 2; m = m + 1) begin
+          drain;
+          if (j & 1) cfg(W, 24, n);
+          if (j & 2) cfg(MW, 24, n);
+          add(60, 4);
+          w_tgt = tail;
+          if (m) aw_tgt = tail;
+          wait_w(tail, 50000);
+          drain;
+          probe(n + m);
+        end
+
+    // random traffic on every channel
+    for (j = 0; j < 60; j = j + 1) begin
+      drain;
+      for (i = 0; i < 6; i = i + 1)
+        if (rnd(5) < 2) cfg(i, 1, 0);
+        else cfg(i, 1 + rnd(20), 1 + rnd(8));
+      if (rnd(4) == 0) cfg(SB, 1 + rnd(4), 60);
+      if (rnd(4) == 0) cfg(MB, 1 + rnd(4), 40);
+      if (rnd(4) == 0) cfg(AW, 1 + rnd(4), 40);
+      if (rnd(6) == 0) cfg(MAW, 1 + rnd(4), 40);
+      add(50, (rnd(3) == 0) ? 0 : (rnd(3) == 0) ? 2 : 4);
+      aw_tgt = tail;
+      w_tgt  = tail;
+      wait_b(tail, 200000);
+      probe(rnd(16));
+    end
+
+    // very long lead of W over AW
+    add(300, 0);
+    w_tgt = tail;
+    wait_w(tail, 20000);
+    tick(20);
+    drain;
+    for (i = 0; i < 4; i = i + 1) probe(i);
+    tick(20);
+
+    if (!done) begin
+      done = 1;
+      $display("VERDICT: PASS");
+      $finish;
+    end
+  end
+
+  // global watchdog
+  initial begin
+    #100_000_000;
+    fail;
+  end
+endmodule

@@ -1,0 +1,382 @@
+`timescale 1ns/1ps
+// Checks: lossless in-order forwarding, AXI valid/payload stability, no spurious
+// or lost beats, full throughput (contiguous source run -> contiguous delivery),
+// recovery within GRACE cycles of back-pressure release, fixed start-up latency.
+module tb;
+  localparam integer GRACE   = 4;
+  localparam integer TIMEOUT = 600;
+
+  reg clk = 0;
+  reg rst_n = 1;
+  reg         m_rvalid = 0;
+  wire        m_rready;
+  reg  [31:0] m_rdata = 0;
+  reg  [3:0]  m_rid = 0;
+  reg         m_rlast = 0;
+  wire        s_rvalid;
+  reg         s_rready = 0;
+  wire [31:0] s_rdata;
+  wire [3:0]  s_rid;
+  wire        s_rlast;
+
+  dut u_dut(.clk(clk), .rst_n(rst_n),
+    .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata), .m_rid(m_rid), .m_rlast(m_rlast),
+    .s_rvalid(s_rvalid), .s_rready(s_rready), .s_rdata(s_rdata), .s_rid(s_rid), .s_rlast(s_rlast));
+
+  always #5 clk = ~clk;
+
+  // ---------------------------------------------------------------- verdict
+  reg done = 0;
+  task fail;
+    begin
+      if (!done) begin
+        done = 1;
+        $display("VERDICT: FAIL");
+        $finish(0);
+      end
+    end
+  endtask
+
+  // ---------------------------------------------------------------- scoreboard
+  reg [36:0] qd [0:65535];
+  integer    qr [0:65535];
+  integer wr = 0, rd = 0;
+  integer run = 0, last_run = -1, front_run = 0;
+  integer run_start = 0, first_lat = 0;
+  integer cycn = 0;
+  integer rr = 0;
+  integer waitc = 0;
+  integer offered = 0;
+  reg pendv = 0;
+  reg hold = 0;
+  reg [36:0] hold_pl = 0;
+  reg [36:0] s_pl;
+  reg pend, have, acc;
+
+  // ---------------------------------------------------------------- beat generator
+  integer lenm = 0, lenf = 4, idm = 0, datam = 0;
+  integer bpos = 0, blen = 1, inc_len = 0;
+  reg [3:0]  bid = 0;
+  reg [15:0] open = 0;
+  reg ilv = 0, closing = 0;
+  integer gi;
+
+  function integer rnd(input integer n);
+    rnd = $urandom_range(n-1, 0);
+  endfunction
+
+  task gen_beat;
+    begin
+      if (closing && open != 0) begin
+        for (gi = 0; gi < 16; gi = gi + 1) if (open[gi]) m_rid = gi;
+        m_rlast = 1;
+        open[m_rid] = 0;
+      end else if (bpos == 0 && ilv && !closing) begin
+        m_rid = rnd(16);
+        m_rlast = (rnd(8) == 0);
+        open[m_rid] = !m_rlast;
+      end else begin
+        if (bpos == 0) begin
+          case (lenm)
+            0: blen = lenf;
+            1: blen = 1 + rnd(256);
+            2: blen = 1 + rnd(8);
+            3: begin inc_len = (inc_len >= 256) ? 1 : inc_len + 1; blen = inc_len; end
+            default: blen = (rnd(2) == 0) ? 1 : 16;
+          endcase
+          case (idm)
+            0: bid = rnd(16);
+            1: bid = bid;
+            default: bid = bid + 1;
+          endcase
+        end
+        m_rid = bid;
+        m_rlast = (bpos == blen - 1);
+        bpos = m_rlast ? 0 : bpos + 1;
+      end
+      case (datam)
+        0: m_rdata = $urandom;
+        1: m_rdata = offered;
+        2: m_rdata = 32'h0;
+        default: m_rdata = {32{offered[0]}};
+      endcase
+      offered = offered + 1;
+    end
+  endtask
+
+  // ---------------------------------------------------------------- one clock cycle
+  // Entered 1ns after a posedge; samples 1ns before the next one.
+  task cyc(input want_v, input want_r);
+    begin
+      s_rready = want_r;
+      if (!pendv) begin
+        if (want_v) begin
+          if (!m_rvalid) begin
+            run = run + 1;
+            run_start = cycn;
+          end
+          gen_beat;
+          m_rvalid = 1;
+        end else
+          m_rvalid = 0;
+      end
+      #8;
+      s_pl = {s_rlast, s_rid, s_rdata};
+      if ((m_rready !== 1'b0 && m_rready !== 1'b1) ||
+          (s_rvalid !== 1'b0 && s_rvalid !== 1'b1)) fail;
+
+      acc = m_rvalid && (m_rready === 1'b1);
+      if (acc) begin
+        qd[wr & 65535] = {m_rlast, m_rid, m_rdata};
+        qr[wr & 65535] = run;
+        wr = wr + 1;
+      end
+      pendv = m_rvalid && !acc;
+
+      pend = (wr != rd);
+      have = pend || m_rvalid;
+      front_run = pend ? qr[rd & 65535] : run;
+
+      // throughput
+      if (s_rready && rr >= GRACE && have && last_run == front_run && s_rvalid !== 1'b1) fail;
+
+      // AXI hold rule
+      if (hold && (s_rvalid !== 1'b1 || s_pl !== hold_pl)) fail;
+      hold = (s_rvalid === 1'b1) && !s_rready;
+      hold_pl = s_pl;
+
+      // nothing to deliver
+      if (s_rvalid === 1'b1 && !have) fail;
+
+      // hang / valid waiting for ready
+      if (have && s_rvalid !== 1'b1) waitc = waitc + 1; else waitc = 0;
+      if (waitc > TIMEOUT) fail;
+
+      // delivery
+      if (s_rvalid === 1'b1 && s_rready) begin
+        if (!pend) fail;
+        else begin
+          if (s_pl !== qd[rd & 65535]) fail;
+          rd = rd + 1;
+          if (last_run != front_run) first_lat = cycn - run_start;
+          last_run = front_run;
+        end
+      end
+
+      rr = s_rready ? rr + 1 : 0;
+      cycn = cycn + 1;
+      @(posedge clk);
+      #1;
+    end
+  endtask
+
+  integer ri;
+  task do_reset;
+    begin
+      rst_n = 0;
+      m_rvalid = 0; s_rready = 0;
+      for (ri = 0; ri < 6; ri = ri + 1) begin
+        #8;
+        if (ri >= 3 && s_rvalid !== 1'b0) fail;
+        @(posedge clk);
+        #1;
+      end
+      rd = wr; hold = 0; pendv = 0; last_run = -1; rr = 0; waitc = 0;
+      bpos = 0; open = 0; closing = 0;
+      rst_n = 1;
+    end
+  endtask
+
+  integer ci;
+  task cycs(input integer n, input v, input r);
+    for (ci = 0; ci < n; ci = ci + 1) cyc(v, r);
+  endtask
+
+  // complete all open bursts at full rate
+  task finish_bursts;
+    begin
+      closing = 1;
+      while (bpos != 0 || open != 0) cyc(1, 1);
+      closing = 0;
+    end
+  endtask
+
+  integer dk;
+  task drain;
+    begin
+      dk = 0;
+      while ((wr != rd || pendv) && dk < 70000) begin cyc(0, 1); dk = dk + 1; end
+      if (wr != rd || pendv) fail;
+      cycs(20, 0, 1);
+    end
+  endtask
+
+  // ---------------------------------------------------------------- tests
+  integer lat_min = 1000000, lat_max = -1;
+  integer tgt;
+  task lat_test(input integer n);
+    begin
+      finish_bursts;
+      drain;
+      ilv = 0; lenm = 0; lenf = n;
+      tgt = offered + n;
+      while (offered < tgt) cyc(1, 1);
+      drain;
+      if (first_lat < lat_min) lat_min = first_lat;
+      if (first_lat > lat_max) lat_max = first_lat;
+      if (lat_max - lat_min > 4) fail;   // start-up latency must be fixed
+    end
+  endtask
+
+  task lat_all;
+    begin
+      lat_test(1);   lat_test(2);   lat_test(3);   lat_test(4);
+      lat_test(5);   lat_test(8);   lat_test(9);   lat_test(16);
+      lat_test(17);  lat_test(32);  lat_test(33);  lat_test(64);
+      lat_test(100); lat_test(128); lat_test(129); lat_test(255);
+      lat_test(256); lat_test(1);   lat_test(256);
+    end
+  endtask
+
+  integer i, j, k, a, b, sp, kp, n1;
+
+  task stream_tests;
+    begin
+      ilv = 0; idm = 0; datam = 0;
+      inc_len = 0; lenm = 3; cycs(33200, 1, 1);
+      finish_bursts;
+      lenm = 0; idm = 1;
+      lenf = 1;   cycs(700, 1, 1);
+      lenf = 2;   cycs(700, 1, 1);
+      lenf = 16;  cycs(1000, 1, 1);
+      lenf = 256; cycs(3000, 1, 1);
+      idm = 2; datam = 2;
+      finish_bursts;
+      lenf = 1;   cycs(700, 1, 1);
+      lenf = 256; cycs(1500, 1, 1);
+      finish_bursts;
+      idm = 0; datam = 0; ilv = 1; cycs(2000, 1, 1);
+      finish_bursts;
+      ilv = 0; lenm = 1;
+    end
+  endtask
+
+  task stall_tests;
+    begin
+      // single stalls of every length with traffic flowing
+      for (j = 0; j < 4; j = j + 1) begin
+        lenm = (j == 0) ? 1 : (j == 1) ? 2 : 0;
+        lenf = (j == 2) ? 256 : 16;
+        for (i = 1; i <= 40; i = i + 1) begin
+          cycs(i, 1, 0);
+          cycs(80 + rnd(40), 1, 1);
+        end
+        cycs(1500, 1, 1);
+      end
+      cycs(300, 1, 0); cycs(800, 1, 1);
+      cycs(700, 1, 0); cycs(800, 1, 1);
+      // periodic stalls
+      for (a = 1; a <= 12; a = a + 1)
+        for (b = 1; b <= 4; b = b + 1) begin
+          for (k = 0; k < 25; k = k + 1) begin
+            cycs(a, 1, 1);
+            cycs(b, 1, 0);
+          end
+          cycs(200, 1, 1);
+        end
+      // sink not ready while idle, source starts at various points
+      for (i = 0; i < 24; i = i + 1) begin
+        finish_bursts;
+        drain;
+        cycs(1 + rnd(20), 0, 0);
+        cycs(i, 1, 0);
+        cycs(150, 1, 1);
+      end
+      finish_bursts;
+      drain;
+      cycs(TIMEOUT + 100, 1, 0);         // valid must not wait for ready
+      cycs(1000, 1, 1);
+      // sink toggling without traffic must not disturb later throughput
+      finish_bursts;
+      drain;
+      for (i = 0; i < 100; i = i + 1) cyc(0, i[0]);
+      cycs(600, 1, 1);
+    end
+  endtask
+
+  task gap_tests;
+    begin
+      lenm = 2;
+      for (i = 1; i <= 20; i = i + 1)
+        for (j = 1; j <= 5; j = j + 1)
+          for (k = 0; k < 4; k = k + 1) begin
+            cycs(i, 1, 1);
+            cycs(j, 0, 1);
+          end
+      cycs(600, 1, 1);
+    end
+  endtask
+
+  task random_tests(input integer episodes);
+    begin
+      for (i = 0; i < episodes; i = i + 1) begin
+        if (rnd(3) == 0) begin
+          finish_bursts;
+          ilv = (rnd(4) == 0);
+        end
+        lenm = rnd(5);
+        lenf = 1 + rnd(32);
+        idm = rnd(3);
+        datam = rnd(4);
+        case (rnd(4)) 0: sp = 100; 1: sp = 80; 2: sp = 50; default: sp = 15; endcase
+        case (rnd(4)) 0: kp = 100; 1: kp = 80; 2: kp = 50; default: kp = 15; endcase
+        n1 = 10 + rnd(140);
+        for (j = 0; j < n1; j = j + 1) cyc(rnd(100) < sp, rnd(100) < kp);
+        if (rnd(4) == 0) cycs(rnd(40), 1, 0);
+        cycs((rnd(10) == 0) ? 700 : 40 + rnd(200), 1, 1);
+        if (rnd(8) == 0) drain;
+      end
+      finish_bursts;
+      ilv = 0; idm = 0; datam = 0; lenm = 1;
+    end
+  endtask
+
+  initial begin
+    #2 rst_n = 0;
+    @(posedge clk);
+    #1;
+    do_reset;
+    cycs(20, 0, 1);
+    lat_all;
+    stream_tests;
+    stall_tests;
+    gap_tests;
+    random_tests(300);
+    cycs(3000, 1, 1);
+    finish_bursts;
+    drain;
+    lat_all;
+
+    // reset with traffic in flight, start immediately afterwards
+    lenm = 1;
+    cycs(50, 1, 1);
+    cycs(10, 1, 0);
+    do_reset;
+    cycs(1000, 1, 1);
+    stall_tests;
+    random_tests(200);
+
+    // very long uninterrupted stream
+    datam = 1;
+    cycs(70000, 1, 1);
+    finish_bursts;
+    drain;
+    if (wr != rd) fail;
+
+    if (!done) begin
+      done = 1;
+      $display("VERDICT: PASS");
+      $finish(0);
+    end
+  end
+endmodule

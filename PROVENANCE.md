@@ -14,6 +14,7 @@
 | p01 spec | translated from Korean |
 | p07 spec | one sentence added (see RESULTS.md) |
 | Grader | recovered, then extended: screening, neutral file names, output limit, stall pairs scored apart |
-| Model runner and report | rewritten. The part that calls models has not been run in this version |
+| Model runner and report | rewritten. The part that calls models has not been run in this version; the 18 new replies were collected outside it and graded with it |
 | Recorded scores | copied from printed output |
-| Saved model replies | **not recovered** |
+| Saved model replies from December | **not recovered** |
+| 18 replies on the stall pairs, 26 December 2026 | new, kept as written in `results/stall_replies_2026-12-26` |

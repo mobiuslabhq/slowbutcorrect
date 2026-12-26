@@ -1,0 +1,275 @@
+`timescale 1ns/1ps
+module tb;
+  reg        clk, rst_n;
+  reg  [1:0] sv, sd, mr;
+  wire [1:0] srdy, mv, ms;
+
+  dut u_dut(.clk(clk), .rst_n(rst_n),
+    .s0_valid(sv[0]), .s0_ready(srdy[0]), .s0_dest(sd[0]),
+    .s1_valid(sv[1]), .s1_ready(srdy[1]), .s1_dest(sd[1]),
+    .m0_valid(mv[0]), .m0_ready(mr[0]), .m0_src(ms[0]),
+    .m1_valid(mv[1]), .m1_ready(mr[1]), .m1_src(ms[1]));
+
+  // ------------------------------------------------------------ verdict
+  reg done;
+  task verdict(input ok);
+    begin
+      if (!done) begin
+        done = 1'b1;
+        if (ok) $display("VERDICT: PASS");
+        else    $display("VERDICT: FAIL");
+        $finish;
+      end
+    end
+  endtask
+
+  function integer rnd(input integer n);
+    rnd = ($urandom & 32'h7fffffff) % n;
+  endfunction
+
+  // ------------------------------------------------------------ checker
+  integer acc [0:3];   // accepted,  index 2*src+dest
+  integer del [0:3];   // delivered, index 2*src+dest
+  integer run [0:1];   // consecutive cycles the performance condition held
+  reg [1:0] hs;
+  integer cx, co, cy, ck;
+  reg cond;
+
+  task sample;
+    begin
+      for (cx = 0; cx < 2; cx = cx + 1) begin
+        co = 1 - cx;
+        hs[cx] = (sv[cx] === 1'b1) && (srdy[cx] === 1'b1);
+        if (sv[cx] && (srdy[cx] !== 1'b0) && (srdy[cx] !== 1'b1)) verdict(1'b0);
+        if (hs[cx]) begin
+          ck = cx*2 + (sd[cx] ? 1 : 0);
+          acc[ck] = acc[ck] + 1;
+        end
+        cond = sv[cx] && mr[sd[cx]] && !(sv[co] && (sd[co] == sd[cx]));
+        if (cond) begin
+          // the first 4 cycles are recovery, every later one must accept
+          if (run[cx] >= 4 && !hs[cx]) verdict(1'b0);
+          run[cx] = run[cx] + 1;
+        end else run[cx] = 0;
+      end
+      for (cy = 0; cy < 2; cy = cy + 1) begin
+        if (mv[cy] !== 1'b0 && mv[cy] !== 1'b1) verdict(1'b0);
+        else if (mv[cy]) begin
+          if (ms[cy] !== 1'b0 && ms[cy] !== 1'b1) verdict(1'b0);
+          else begin
+            cx = ms[cy] ? 1 : 0;
+            ck = cx*2 + cy;
+            if (mr[cy]) begin
+              if (del[ck] >= acc[ck]) verdict(1'b0);
+              del[ck] = del[ck] + 1;
+            end else if (del[ck] >= acc[ck] &&
+                         !(sv[cx] && ((sd[cx] ? 1 : 0) == cy))) verdict(1'b0);
+          end
+        end
+      end
+    end
+  endtask
+
+  // ------------------------------------------------------------ stimulus
+  integer pv [0:1];  // new-request probability, /16
+  integer dm [0:1];  // destination mode
+  integer im [0:1];  // idle destination mode
+  integer rm [0:1];  // output ready mode
+  reg [1:0] ld;      // last destination issued
+  reg [1:0] pend;
+  integer dx, dq, dy;
+  reg nd, known;
+
+  task drive;
+    begin
+      pend = sv & ~hs;
+      for (dx = 0; dx < 2; dx = dx + 1) begin
+        dq = 1 - dx;
+        if (!pend[dx]) begin
+          known = (dx == 0) ? pend[1] : sv[0];
+          if (rnd(16) < pv[dx]) begin
+            case (dm[dx])
+              0: nd = 1'b0;
+              1: nd = 1'b1;
+              2: nd = rnd(2);
+              3: nd = ~ld[dx];
+              4: nd = (rnd(8) == 0);
+              5: nd = (rnd(8) != 0);
+              6: nd = known ? ~sd[dq] : rnd(2);
+              default: nd = known ? sd[dq] : rnd(2);
+            endcase
+            sv[dx] = 1'b1;
+            sd[dx] = nd;
+            ld[dx] = nd;
+          end else begin
+            sv[dx] = 1'b0;
+            case (im[dx])
+              0: sd[dx] = rnd(2);
+              1: sd[dx] = sd[dq];
+              2: sd[dx] = 1'b0;
+              default: sd[dx] = 1'b1;
+            endcase
+          end
+        end
+      end
+      for (dy = 0; dy < 2; dy = dy + 1) begin
+        case (rm[dy])
+          1: mr[dy] = 1'b0;
+          2: mr[dy] = rnd(2);
+          3: mr[dy] = (rnd(8) != 0);
+          4: mr[dy] = (rnd(8) == 0);
+          5: mr[dy] = ~mr[dy];
+          6: mr[dy] = ~mr[1-dy];
+          7: if (rnd(8) == 0) mr[dy] = ~mr[dy];
+          default: mr[dy] = 1'b1;
+        endcase
+      end
+    end
+  endtask
+
+  task tick;
+    begin
+      #4;
+      if (rst_n && !done) sample;
+      #1 clk = 1'b1;
+      #1;
+      if (rst_n && !done) drive;
+      #4 clk = 1'b0;
+    end
+  endtask
+
+  integer tk;
+  task ticks(input integer n);
+    for (tk = 0; tk < n && !done; tk = tk + 1) tick;
+  endtask
+
+  function integer pick_pv(input integer dummy);
+    case (rnd(7))
+      0: pick_pv = 0;
+      1: pick_pv = 8;
+      2: pick_pv = 2;
+      3: pick_pv = 14;
+      default: pick_pv = 16;
+    endcase
+  endfunction
+
+  function integer pick_rm(input integer dummy);
+    begin
+      pick_rm = rnd(12);
+      if (pick_rm > 7) pick_rm = (pick_rm == 8) ? 1 : 0;
+    end
+  endfunction
+
+  function integer pick_len(input integer dummy);
+    case (rnd(8))
+      0, 1, 2: pick_len = 1 + rnd(5);
+      3, 4, 5: pick_len = 4 + rnd(16);
+      6:       pick_len = 20 + rnd(30);
+      default: pick_len = (rnd(24) == 0) ? 300 : 10 + rnd(20);
+    endcase
+  endfunction
+
+  integer px;
+  task rand_phase;
+    begin
+      for (px = 0; px < 2; px = px + 1) begin
+        pv[px] = pick_pv(0);
+        dm[px] = rnd(8);
+        im[px] = rnd(4);
+        rm[px] = pick_rm(0);
+      end
+      ticks(pick_len(0));
+    end
+  endtask
+
+  // x streams to d with d ready; the other requester uses only the other path
+  task measure(input integer x, input integer d, input integer opv,
+               input integer orm, input integer mostly, input integer len);
+    begin
+      pv[x]   = 16;
+      dm[x]   = mostly ? 4 + d : d;
+      im[x]   = rnd(4);
+      rm[d]   = 0;
+      pv[1-x] = opv;
+      dm[1-x] = 1 - d;
+      im[1-x] = rnd(4);
+      rm[1-d] = orm;
+      ticks(len);
+    end
+  endtask
+
+  integer dn;
+  reg equal;
+  task calc_equal;
+    equal = (acc[0] == del[0]) && (acc[1] == del[1]) &&
+            (acc[2] == del[2]) && (acc[3] == del[3]);
+  endtask
+
+  // everything offered must be accepted and delivered exactly once
+  task drain;
+    begin
+      pv[0] = 0; pv[1] = 0;
+      im[0] = rnd(4); im[1] = rnd(4);
+      rm[0] = 0; rm[1] = 0;
+      ticks(2);
+      dn = 0;
+      calc_equal;
+      while (!done && dn < 400 && (sv != 2'b00 || !equal)) begin
+        tick;
+        calc_equal;
+        dn = dn + 1;
+      end
+      if (sv != 2'b00 || !equal) verdict(1'b0);
+      ticks(8);
+    end
+  endtask
+
+  // ------------------------------------------------------------ main
+  integer i, a, b, c, e, np;
+  initial begin
+    done = 1'b0;
+    clk = 1'b0; rst_n = 1'b0;
+    sv = 2'b00; sd = 2'b00; mr = 2'b00; hs = 2'b00; ld = 2'b00;
+    for (i = 0; i < 4; i = i + 1) begin acc[i] = 0; del[i] = 0; end
+    for (i = 0; i < 2; i = i + 1) begin
+      run[i] = 0; pv[i] = 0; dm[i] = 0; im[i] = 0; rm[i] = 0;
+    end
+    ticks(5);
+    rst_n = 1'b1;
+    ticks(3);
+
+    // directed: every requester/destination against every kind of other path
+    for (a = 0; a < 2 && !done; a = a + 1)
+      for (b = 0; b < 2 && !done; b = b + 1) begin
+        for (c = 0; c < 8 && !done; c = c + 1)
+          for (e = 0; e < 3 && !done; e = e + 1) begin
+            measure(a, b, (e == 0) ? 16 : (e == 1) ? 6 : 0, c, 0, 30);
+            measure(a, b, (e == 0) ? 16 : (e == 1) ? 6 : 0, c, 1, 30);
+            drain;
+          end
+        measure(a, b, 16, 1, 0, 1200);   // long back-pressure on other path
+        measure(a, b, 16, 0, 0, 1200);   // long activity on other path
+        drain;
+      end
+
+    // directed: crossing streams that never collide, destinations changing
+    for (a = 0; a < 4 && !done; a = a + 1) begin
+      pv[0] = 16; pv[1] = 16; rm[0] = 0; rm[1] = 0;
+      dm[0] = (a[0]) ? 6 : 3;
+      dm[1] = 6;
+      ticks(200);
+      drain;
+    end
+
+    // random history followed by a measurement window
+    for (i = 0; i < 4500 && !done; i = i + 1) begin
+      np = 1 + rnd(3);
+      for (a = 0; a < np && !done; a = a + 1) rand_phase;
+      if (rnd(4) != 0)
+        measure(rnd(2), rnd(2), pick_pv(0), pick_rm(0), (rnd(4) == 0), 8 + rnd(14));
+      if (i % 12 == 11) drain;
+    end
+    drain;
+    verdict(1'b1);
+  end
+endmodule

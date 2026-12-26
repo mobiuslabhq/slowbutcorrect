@@ -1,0 +1,436 @@
+`timescale 1ns/1ps
+// AXI AR arbiter fairness testbench.
+// Checks: (1) a waiting requester sees at most 4 accepts of the other one,
+//         (2) every accepted request appears once, in order per source, on m
+//             with the right address and m_arsrc,
+//         (3) forward progress when m_arready is high, no X on handshakes.
+// m_arready is driven by fixed, periodic, random and DUT-reactive
+// (adversarial) patterns, for each requester as the victim.
+module tb;
+  localparam integer BOUND = 4;
+  localparam integer QN    = 1024;
+
+  reg         clk, rst_n;
+  reg  [1:0]  v;
+  reg  [31:0] a0, a1;
+  wire [1:0]  sr;
+  wire        m_arvalid, m_arsrc;
+  wire [31:0] m_araddr;
+  reg         m_arready;
+
+  dut u_dut (
+    .clk(clk), .rst_n(rst_n),
+    .s0_arvalid(v[0]), .s0_arready(sr[0]), .s0_araddr(a0),
+    .s1_arvalid(v[1]), .s1_arready(sr[1]), .s1_araddr(a1),
+    .m_arvalid(m_arvalid), .m_arready(m_arready),
+    .m_araddr(m_araddr), .m_arsrc(m_arsrc));
+
+  // ---------------------------------------------------------------- state
+  reg failed;
+  reg noted;
+
+  // stimulus configuration
+  integer vm [0:1];      // valid mode
+  integer vg [0:1];      // valid mode parameter
+  integer rmode;         // ready mode
+  integer dd, ll;        // delay / escape limit
+  integer rp;            // probability or period
+  integer rph;           // phase
+  reg     victim;
+  reg [31:0] pat;
+  integer plen;
+
+  // stimulus state
+  integer idle [0:1];
+  integer oacc [0:1];
+  integer tgt  [0:1];
+  integer blen [0:1];
+  reg [31:0] nxt [0:1];
+  reg [1:0]  acc;
+  reg [1:0]  nv;
+  reg        go, rdy, adv, last_stall;
+  integer    st, vst, cyc, bcnt;
+  reg        blev;
+
+  // checker state
+  integer cnt [0:1];
+  integer nolive;
+  reg [31:0] sq0 [0:QN-1];
+  reg [31:0] sq1 [0:QN-1];
+  reg [31:0] mq0 [0:QN-1];
+  reg [31:0] mq1 [0:QN-1];
+  integer sw0, sw1, mw0, mw1, cp0, cp1;
+  reg        pv, pr, ps;
+  reg [31:0] pa;
+  reg        mhs;
+
+  integer i, k, n1, n2, n3, n4;
+
+  function [31:0] rnd(input [31:0] n);
+    reg [31:0] r;
+    begin
+      r = $urandom;
+      rnd = (r >> 3) % n;
+    end
+  endfunction
+
+  function integer lsel(input integer x);
+    case (x)
+      0: lsel = 0;
+      1: lsel = 1;
+      2: lsel = 2;
+      3: lsel = 3;
+      4: lsel = 5;
+      5: lsel = 9;
+      6: lsel = 17;
+      7: lsel = 34;
+      8: lsel = 70;
+      9: lsel = 140;
+      10: lsel = 300;
+      default: lsel = 1100;
+    endcase
+  endfunction
+
+  function integer dsel(input integer x);
+    case (x)
+      0: dsel = 0;
+      1: dsel = 1;
+      2: dsel = 3;
+      3: dsel = 8;
+      4: dsel = 2;
+      5: dsel = 5;
+      6: dsel = 17;
+      default: dsel = 40;
+    endcase
+  endfunction
+
+  task fail(input integer code);
+    begin
+      if (!failed) begin
+        case (code)
+          1: $display("ERR t=%0t: s0 waiting, s1 accepted more than %0d times", $time, BOUND);
+          2: $display("ERR t=%0t: s1 waiting, s0 accepted more than %0d times", $time, BOUND);
+          3: $display("ERR t=%0t: X on a handshake output", $time);
+          4: $display("ERR t=%0t: address mismatch on m for source 0", $time);
+          5: $display("ERR t=%0t: address mismatch on m for source 1", $time);
+          6: $display("ERR t=%0t: no progress although m_arready is high", $time);
+          7: $display("ERR t=%0t: accepted requests and m transfers differ in number", $time);
+          8: $display("ERR t=%0t: request still pending after drain", $time);
+          default: $display("ERR t=%0t: code %0d", $time, code);
+        endcase
+      end
+      failed = 1'b1;
+    end
+  endtask
+
+  task clear_state;
+    begin
+      for (i = 0; i < 2; i = i + 1) begin
+        idle[i] = 0; oacc[i] = 0; tgt[i] = 0; blen[i] = 0; cnt[i] = 0;
+      end
+      acc = 2'b00; last_stall = 1'b0;
+      st = 0; vst = 0; bcnt = 0; blev = 1'b0;
+      nolive = 0;
+      sw0 = 0; sw1 = 0; mw0 = 0; mw1 = 0; cp0 = 0; cp1 = 0;
+      pv = 1'b0; pr = 1'b0; ps = 1'b0; pa = 32'd0;
+    end
+  endtask
+
+  // ---------------------------------------------------------------- drive
+  task drive_valids;
+    begin
+      nv = v & ~acc;
+      for (i = 0; i < 2; i = i + 1) begin
+        if (!nv[i]) begin
+          case (vm[i])
+            0: go = 1'b1;
+            1: go = (idle[i] >= vg[i]);
+            2: go = (rnd(16) <= (vg[i] % 16));
+            3: go = 1'b0;
+            4: go = (oacc[i] >= tgt[i]) || (idle[i] > 300);
+            5: go = last_stall || (idle[i] > 60);
+            default: begin
+              if (blen[i] <= 0 && idle[i] >= vg[i]) blen[i] = 1 + rnd(12);
+              go = (blen[i] > 0);
+            end
+          endcase
+          if (go) begin
+            nv[i] = 1'b1;
+            if (rnd(4) == 0) nxt[i] = $urandom;
+            else             nxt[i] = nxt[i] + 32'd64;
+          end else begin
+            idle[i] = idle[i] + 1;
+          end
+        end
+      end
+      a0 = nv[0] ? nxt[0] : $urandom;
+      a1 = nv[1] ? nxt[1] : $urandom;
+      v  = nv;
+    end
+  endtask
+
+  task drive_ready;
+    begin
+      // adversary: serve only the attacker, give in after a bounded stall
+      if (st >= ll + dd) adv = 1'b1;
+      else adv = (m_arvalid === 1'b1) && (m_arsrc === ~victim) && (vst >= dd);
+
+      case (rmode)
+        0: rdy = 1'b1;
+        1: rdy = (rnd(16) < rp);
+        2: rdy = ((cyc % rp) == (rph % rp));
+        3: rdy = adv;
+        4: rdy = ((m_arvalid === 1'b1) && (vst >= dd)) || (st >= dd + 50);
+        5: begin
+          if (bcnt <= 0) begin
+            blev = ~blev;
+            bcnt = 1 + rnd(blev ? rp : (dd + 2));
+          end
+          bcnt = bcnt - 1;
+          rdy = blev;
+        end
+        6: rdy = (m_arvalid !== 1'b1) || (vst >= dd);
+        7: rdy = adv ^ (rnd(8) == 0);
+        8: rdy = v[~victim] || (st >= ll);
+        default: rdy = pat[cyc % plen];
+      endcase
+      m_arready = rdy;
+    end
+  endtask
+
+  // ---------------------------------------------------------------- check
+  task sample_check;
+    begin
+      if ((^m_arvalid) === 1'bx) fail(3);
+      if (v[0] && (sr[0] !== 1'b0) && (sr[0] !== 1'b1)) fail(3);
+      if (v[1] && (sr[1] !== 1'b0) && (sr[1] !== 1'b1)) fail(3);
+      if (m_arvalid === 1'b1 && (m_arsrc !== 1'b0) && (m_arsrc !== 1'b1)) fail(3);
+
+      acc[0] = v[0] && (sr[0] === 1'b1);
+      acc[1] = v[1] && (sr[1] === 1'b1);
+      mhs    = (m_arvalid === 1'b1) && m_arready;
+
+      // fairness
+      if (acc[0] || !v[0]) cnt[0] = 0;
+      else if (acc[1])     cnt[0] = cnt[0] + 1;
+      if (acc[1] || !v[1]) cnt[1] = 0;
+      else if (acc[0])     cnt[1] = cnt[1] + 1;
+      if (cnt[0] > BOUND) fail(1);
+      if (cnt[1] > BOUND) fail(2);
+
+      // scoreboard
+      if (acc[0]) begin sq0[sw0 % QN] = a0; sw0 = sw0 + 1; end
+      if (acc[1]) begin sq1[sw1 % QN] = a1; sw1 = sw1 + 1; end
+      if (mhs) begin
+        if (m_arsrc === 1'b1) begin mq1[mw1 % QN] = m_araddr; mw1 = mw1 + 1; end
+        else                  begin mq0[mw0 % QN] = m_araddr; mw0 = mw0 + 1; end
+      end
+      while (cp0 < sw0 && cp0 < mw0) begin
+        if (sq0[cp0 % QN] !== mq0[cp0 % QN]) fail(4);
+        cp0 = cp0 + 1;
+      end
+      while (cp1 < sw1 && cp1 < mw1) begin
+        if (sq1[cp1 % QN] !== mq1[cp1 % QN]) fail(5);
+        cp1 = cp1 + 1;
+      end
+      if (sw0 - mw0 > 512 || mw0 - sw0 > 512 ||
+          sw1 - mw1 > 512 || mw1 - sw1 > 512) fail(7);
+
+      // progress
+      if (acc != 2'b00) nolive = 0;
+      else if (m_arready && (v != 2'b00)) nolive = nolive + 1;
+      if (nolive > 100) fail(6);
+
+      // AXI stability: outside the stated requirement, so only reported
+      if (pv && !pr && !noted &&
+          (m_arvalid !== 1'b1 || m_arsrc !== ps || m_araddr !== pa)) begin
+        noted = 1'b1;
+        $display("NOTE t=%0t: m AR channel changed while stalled", $time);
+      end
+
+      // bookkeeping for the stimulus
+      if (mhs) begin
+        st = 0; vst = 0;
+      end else begin
+        if (v != 2'b00 || m_arvalid === 1'b1) st = st + 1; else st = 0;
+        if (m_arvalid === 1'b1) begin
+          if (pv && !pr && (ps !== m_arsrc)) vst = 1;
+          else vst = vst + 1;
+        end else vst = 0;
+      end
+      last_stall = (m_arvalid === 1'b1) && !m_arready;
+      pv = (m_arvalid === 1'b1); pr = m_arready; ps = m_arsrc; pa = m_araddr;
+
+      for (i = 0; i < 2; i = i + 1) begin
+        if (acc[i]) begin
+          idle[i] = 0;
+          oacc[i] = 0;
+          tgt[i]  = rnd(vg[i] + 1);
+          blen[i] = blen[i] - 1;
+        end else if (acc[1-i]) oacc[i] = oacc[i] + 1;
+      end
+      cyc = cyc + 1;
+    end
+  endtask
+
+  task step;
+    begin
+      #1 drive_valids;
+      #1 drive_ready;
+      #3 clk = 1'b0;
+      #4 sample_check;
+      #1 clk = 1'b1;
+    end
+  endtask
+
+  task run(input integer n);
+    begin
+      for (k = 0; k < n && !failed; k = k + 1) step;
+    end
+  endtask
+
+  task drain;
+    begin
+      if (!failed) begin
+        vm[0] = 3; vm[1] = 3; rmode = 0;
+        run(300);
+        if (!failed) begin
+          if ((v & ~acc) != 2'b00) fail(8);
+          if (sw0 != mw0 || sw1 != mw1) fail(7);
+        end
+      end
+    end
+  endtask
+
+  task do_reset;
+    begin
+      if (!failed) begin
+        #1;
+        v = 2'b00; m_arready = 1'b0; rst_n = 1'b0;
+        for (k = 0; k < 5; k = k + 1) begin
+          #4 clk = 1'b0;
+          #5 clk = 1'b1;
+          #1;
+        end
+        #1 rst_n = 1'b1;
+        clear_state;
+        #3 clk = 1'b0;
+        #5 clk = 1'b1;
+      end
+    end
+  endtask
+
+  // attacker / victim valid modes for the current victim
+  task set_v(input integer am, input integer ag, input integer wm, input integer wg);
+    begin
+      vm[~victim & 1'b1] = am; vg[~victim & 1'b1] = ag;
+      vm[victim] = wm;         vg[victim] = wg;
+    end
+  endtask
+
+  // ---------------------------------------------------------------- main
+  initial begin
+    failed = 1'b0; noted = 1'b0;
+    clk = 1'b1; rst_n = 1'b0;
+    v = 2'b00; a0 = 0; a1 = 0; m_arready = 1'b0;
+    vm[0] = 3; vm[1] = 3; vg[0] = 0; vg[1] = 0;
+    nxt[0] = 32'h1000_0000; nxt[1] = 32'h8000_0000;
+    rmode = 0; dd = 0; ll = 4; rp = 8; rph = 0; victim = 1'b0;
+    pat = 32'h1; plen = 4; cyc = 0;
+    clear_state;
+    do_reset;
+
+    // each requester alone, then both saturated
+    victim = 1'b0; set_v(3, 0, 0, 0); run(200);
+    victim = 1'b1; set_v(3, 0, 0, 0); run(200);
+    set_v(0, 0, 0, 0); run(8000);
+    drain; do_reset;
+
+    // every ready mode, each victim, attacker saturated or with gaps
+    for (n1 = 0; n1 < 2; n1 = n1 + 1)
+      for (n2 = 0; n2 < 10; n2 = n2 + 1)
+        for (n3 = 0; n3 < 3; n3 = n3 + 1) if (!failed) begin
+          victim = n1[0];
+          rmode = n2; dd = n3 + 1; ll = 12; rp = 3 + n3; rph = n3;
+          pat = $urandom | 32'h1; plen = 5 + 3*n3;
+          set_v((n3 == 0) ? 0 : 1, n3, 0, 0);
+          run(600);
+        end
+
+    // periodic ready, all short periods
+    for (n1 = 1; n1 <= 20; n1 = n1 + 1) if (!failed) begin
+      rmode = 2; rp = n1; rph = rnd(n1);
+      set_v(0, 0, 0, 0);
+      run(200 + 20*n1);
+    end
+
+    // fixed delay after valid
+    for (n1 = 0; n1 <= 20; n1 = n1 + 1) if (!failed) begin
+      rmode = (n1 & 1) ? 6 : 4; dd = n1;
+      set_v(0, 0, 0, 0); run(200 + 20*n1);
+      rmode = (n1 & 1) ? 4 : 6;
+      set_v(0, 0, 0, 0); run(200 + 20*n1);
+    end
+
+    // reactive adversary: sweep stall limits and delays
+    for (n1 = 0; n1 < 12; n1 = n1 + 1)
+      for (n2 = 0; n2 < 4; n2 = n2 + 1)
+        for (n3 = 0; n3 < 2; n3 = n3 + 1) if (!failed) begin
+          victim = n3[0];
+          rmode = 3; ll = lsel(n1); dd = dsel(n2);
+          set_v(0, 0, 0, 0);
+          run(300 + 5*ll);
+          set_v(1, 1 + (n2 & 1), 0, 0);
+          run(300 + 5*ll);
+        end
+
+    // victim arriving after k accepts of a streaming attacker
+    for (n1 = 0; n1 < 2; n1 = n1 + 1)
+      for (n2 = 0; n2 < 6; n2 = n2 + 1) if (!failed) begin
+        victim = n1[0];
+        case (n2)
+          0: rmode = 0;
+          1: rmode = 1;
+          2: rmode = 3;
+          3: rmode = 4;
+          4: rmode = 2;
+          default: rmode = 7;
+        endcase
+        rp = (n2 == 4) ? 2 : 8; rph = 0; dd = 1; ll = 10;
+        set_v(0, 0, 4, (n2 & 1) ? 10 : 40);
+        run(2000);
+      end
+    drain; do_reset;
+
+    // constrained random
+    for (n4 = 0; n4 < 300; n4 = n4 + 1) if (!failed) begin
+      victim = rnd(2);
+      rmode  = rnd(10);
+      dd     = (rnd(3) == 0) ? dsel(rnd(8)) : rnd(4);
+      ll     = (rnd(4) == 0) ? lsel(rnd(10)) : rnd(20);
+      rp     = 1 + rnd(12);
+      rph    = rnd(12);
+      pat    = $urandom | 32'h1;
+      plen   = 2 + rnd(31);
+      if (plen > 32) plen = 32;
+      case (rnd(6))
+        0, 1:    set_v(0, 0, 0, 0);
+        2:       set_v(1, rnd(4), 0, 0);
+        3:       set_v(0, 0, rnd(7), rnd(16));
+        4:       set_v(6, rnd(6), 0, 0);
+        default: set_v(rnd(7), rnd(16), rnd(7), rnd(16));
+      endcase
+      run(300 + rnd(400));
+      if (rnd(12) == 0) begin
+        drain;
+        if (rnd(2) == 0) do_reset;
+      end
+    end
+
+    drain;
+
+    if (failed) $display("VERDICT: FAIL");
+    else        $display("VERDICT: PASS");
+    $finish;
+  end
+endmodule

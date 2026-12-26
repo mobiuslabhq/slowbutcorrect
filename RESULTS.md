@@ -1,8 +1,8 @@
 # Results
 
-Two kinds of evidence, kept apart on purpose.
+Three kinds of evidence, kept apart on purpose: self-tests, old recorded scores, and new runs on the stall pairs.
 
-## 1. Rerun now (26 December 2026, no model calls)
+## 1. Self-tests (26 December 2026, no model calls)
 
 Linux, Icarus Verilog 12.0. Reproduce with `python check.py` and `python experiments/random_backpressure.py`.
 
@@ -71,12 +71,53 @@ There was no short-stall twin then, so stall length was not shown to be the caus
   bypass was possible. The replies would have to be read to rule it out. The filter now expands macros first.
 - Free models from other vendors were also tried. Most calls failed or were rate-limited, so those scores are left out.
 
-## Next run
+## 3. Stall pairs, new runs (26 December 2026)
 
-Six problems with stall pairs, 3 models, 3 fresh replies each: 54 calls. The rule is fixed before any reply is seen:
+**The hint did not hold for `opus`.** In every reply that could be graded, the long-stall bug was caught.
+
+The rule below was written before any reply was seen, for 3 models x 6 problems x 3 replies = 54 calls. Only `opus` could
+be run this time, so 18 calls were made and 36 were not. Nothing is known yet about `haiku` or `sonnet`.
 
 - Compare `bad_short_*` and `bad_long_*` **within the same reply**.
 - Count only replies that compile and accept at least one correct circuit.
 - Say that models miss long-stall bugs only if the long twin is missed while the short one is caught in at least 30% of
   the usable pairs, in at least 4 of the 6 problems.
 - Otherwise publish that the hint did not hold.
+
+| | Result |
+|---|---|
+| Replies graded | 16 of 18 |
+| Short-stall bug caught, graded replies | 19 of 19 |
+| Long-stall bug caught, graded replies | **19 of 19** |
+| Core slow circuits missed, graded replies | 0 |
+| Correct circuits rejected, graded replies | 0 |
+
+The two replies without a score: one did not compile (a Cyrillic letter in a variable name), one was refused by the grader's
+source filter for a harmless `$test$plusargs("verbose")`. Solvers had not been told about that filter. With one line
+repaired in each, both get every circuit right. They still count as failures in the score.
+
+**How far does it reach?** Chosen after seeing the scores, so read it as exploration. The same bugs were rebuilt to wake
+after longer stalls, and the same 18 replies graded them (the two above with their one-line repair).
+
+| Bug wakes after | 40 | 80 | 160 | 320 | 640 | 1280 | 2560 cycles |
+|---|---|---|---|---|---|---|---|
+| Caught, of 21 | 21 | 21 | 20 | 19 | 17 | 10 | 6 |
+
+The replies try long stalls on purpose, often hundreds or thousands of cycles. No fixed stall list covers every length.
+
+**Reasons to doubt this result**
+
+- **Not fully blind.** Each solver was a fresh agent that got only the text of `spec.md` as its task. Its background context
+  also held the maintainer's project notes, which name SlowButCorrect, its public address and the planned runs. They say nothing about
+  stalls or any bug. The name alone is a cue, and it more likely helped than hurt.
+- **Tools were present.** Solvers were told to write one file and use nothing else. Each run logged exactly one tool call and
+  left its file. Full transcripts were not kept, so this cannot be checked further.
+- **Few runs.** With 0 misses in 16 replies, a true miss rate of up to about 17% per reply would still be plausible (95%).
+- **One model, one alias.** The exact version behind `opus` was not reported. The setup also differs from December, so the change
+  from 5 of 6 misses on p05 cannot be put down to any single cause.
+
+Files: [scores](results/stall_pairs_2026-12-26.csv), [all 18 replies](results/stall_replies_2026-12-26),
+[longer stalls](results/stall_length_sweep_2026-12-26.csv). To check them without any model call, after `python check.py` (the first line takes several minutes):
+
+    python bench/solve.py --regrade results/stall_replies_2026-12-26
+    python experiments/stall_length_sweep.py

@@ -1,0 +1,394 @@
+`timescale 1ns/1ps
+// Testbench for the AXI-read to APB bridge without idle cycles.
+//  * APB protocol: one setup cycle, access until pready, stable paddr
+//  * every request gives exactly one transfer, in order, with its address
+//  * psel may be low only while s_arvalid is low or in the first 4 cycles after
+module tb;
+  localparam int QN = 8192;
+  localparam int RESTART = 4;
+
+  reg         clk = 0;
+  reg         rst_n = 0;
+  reg         arvalid = 0;
+  reg  [31:0] araddr = 0;
+  reg         pready = 0;
+  wire        arready, psel, penable;
+  wire [31:0] paddr;
+
+  dut u_dut (.clk(clk), .rst_n(rst_n),
+             .s_arvalid(arvalid), .s_arready(arready), .s_araddr(araddr),
+             .psel(psel), .penable(penable), .paddr(paddr), .pready(pready));
+
+  always #5 clk = ~clk;
+
+  // ---------------------------------------------------------------- verdict
+  reg finished = 0;
+  task verdict(input ok);
+    begin
+      if (!finished) begin
+        finished = 1;
+        if (ok) $display("VERDICT: PASS");
+        else    $display("VERDICT: FAIL");
+        $finish;
+      end
+    end
+  endtask
+
+  // ---------------------------------------------------------------- state
+  reg [31:0] q [0:QN-1];     // presented addresses
+  int  pi = 0;               // requests presented
+  int  si = 0;               // transfers started
+  reg  exp_access = 0;       // this cycle must be an access cycle
+  reg [31:0] cur = 0;
+  int  vcnt = 0;             // preceding consecutive cycles with arvalid high
+  reg  hs = 0;               // handshake in the last sampled cycle
+  int  idle_out = 0;         // idle cycles with requests outstanding
+
+  // stimulus control
+  reg  autom = 0;            // pick streaks and gaps automatically
+  int  streak_left = 0;
+  int  gap_left = 0;
+  int  smode = 0, gmode = 0, wmode = 0, amode = 0, pmode = 0;
+  int  wfix = 0;
+  int  wforce = -1;
+  int  wait_left = 0;
+  reg  walt = 0;
+  reg [31:0] last = 32'h0000_0100;
+  int  t_r, t_a, t_k;
+
+  function automatic int rnd(input int lo, input int hi);
+    reg [31:0] u;
+    reg [31:0] span;
+    begin
+      u = $urandom;
+      span = hi - lo + 1;
+      u = u % span;
+      rnd = lo + $signed(u);
+    end
+  endfunction
+
+  task next_addr;
+    begin
+      t_a = amode;
+      if (t_a >= 9) t_a = rnd(0, 8);
+      case (t_a)
+        0: last = last + 32'd4;
+        1: begin
+             last = $urandom;
+             if (rnd(0, 1) == 0) last[1:0] = 2'b00;
+           end
+        2: last = last;
+        3: case (rnd(0, 13))
+             0: last = 32'h0000_0000;
+             1: last = 32'h0000_0004;
+             2: last = 32'h0000_0FFC;
+             3: last = 32'h0000_1000;
+             4: last = 32'hFFFF_FFFC;
+             5: last = 32'h8000_0000;
+             6: last = 32'h7FFF_FFFC;
+             7: last = 32'h0000_03FC;
+             8: last = 32'h0000_0400;
+             9: last = 32'hFFFF_F000;
+             10: last = 32'h5555_5554;
+             11: last = 32'hAAAA_AAA8;
+             12: last = 32'h0000_FFFC;
+             default: last = 32'h0001_0000;
+           endcase
+        4: last = last + (32'd1 << rnd(2, 31));
+        5: last = last - 32'd4;
+        6: last = {last[31:12] ^ (20'd1 << rnd(0, 19)), last[11:0]};
+        7: if (last[11:0] >= 12'hFF0 || last[11:0] < 12'h008) last = last + 32'd4;
+           else last = {last[31:12], 12'hFF4};
+        default: last = last ^ (32'd1 << rnd(0, 31));
+      endcase
+    end
+  endtask
+
+  task pick_wait;
+    begin
+      if (wforce >= 0) begin
+        wait_left = wforce;
+        wforce = -1;
+      end else begin
+        case (wmode)
+          0: wait_left = 0;
+          1: wait_left = wfix;
+          2: wait_left = rnd(0, 3);
+          3: wait_left = (rnd(0, 3) != 0) ? 0 : rnd(1, 12);
+          4: wait_left = rnd(0, 20);
+          5: wait_left = rnd(5, 12);
+          6: if (rnd(0, 19) != 0) wait_left = rnd(0, 2);
+             else case (rnd(0, 6))
+               0: wait_left = rnd(14, 18);
+               1: wait_left = rnd(30, 34);
+               2: wait_left = rnd(62, 66);
+               3: wait_left = rnd(126, 130);
+               4: wait_left = rnd(254, 258);
+               default: wait_left = rnd(8, 40);
+             endcase
+          default: begin
+             walt = ~walt;
+             wait_left = walt ? 0 : rnd(1, 6);
+          end
+        endcase
+      end
+    end
+  endtask
+
+  task pick_streak_gap;
+    begin
+      case (smode)
+        0: streak_left = rnd(1, 2);
+        1: streak_left = rnd(1, 6);
+        2: streak_left = rnd(4, 30);
+        3: streak_left = rnd(50, 300);
+        default: streak_left = (rnd(0, 1) == 0) ? rnd(1, 4) : rnd(5, 40);
+      endcase
+      case (gmode)
+        0: gap_left = 1;
+        1: gap_left = rnd(1, 3);
+        2: gap_left = rnd(1, 12);
+        3: gap_left = (rnd(0, 7) == 0) ? rnd(20, 80) : rnd(1, 6);
+        default: gap_left = (rnd(0, 9) == 0) ? rnd(100, 300) : rnd(1, 2);
+      endcase
+    end
+  endtask
+
+  // ---------------------------------------------------------------- one cycle
+  task tick;
+    begin
+      @(posedge clk);
+      #1;
+      // request channel: hold until the handshake
+      if (!(arvalid && !hs)) begin
+        if (autom && streak_left == 0 && gap_left == 0) pick_streak_gap;
+        if (streak_left > 0) begin
+          streak_left = streak_left - 1;
+          next_addr;
+          arvalid = 1;
+          araddr  = last;
+          q[pi % QN] = last;
+          pi = pi + 1;
+        end else begin
+          if (gap_left > 0) gap_left = gap_left - 1;
+          arvalid = 0;
+          araddr  = $urandom;
+        end
+      end
+      // APB slave
+      if (exp_access) begin
+        if (wait_left == 0) pready = 1;
+        else begin
+          pready = 0;
+          wait_left = wait_left - 1;
+        end
+      end else begin
+        case (pmode)
+          0: pready = 0;
+          1: pready = 1;
+          default: pready = $urandom;
+        endcase
+      end
+      #8;
+      check;
+    end
+  endtask
+
+  task check;
+    begin
+      hs = arvalid && (arready === 1'b1);
+      if (arvalid && (^arready) === 1'bx) verdict(0);
+      if ((^psel) === 1'bx || (^penable) === 1'bx) verdict(0);
+
+      if (exp_access) begin
+        idle_out = 0;
+        if (psel !== 1'b1 || penable !== 1'b1 || paddr !== cur) verdict(0);
+        if (pready) exp_access = 0;
+      end else if (psel === 1'b1) begin
+        idle_out = 0;
+        if (penable !== 1'b0) verdict(0);
+        if (si >= pi) verdict(0);              // nothing was requested
+        else begin
+          cur = q[si % QN];
+          if (paddr !== cur) verdict(0);
+          si = si + 1;
+        end
+        exp_access = 1;
+        pick_wait;
+      end else begin
+        if (penable !== 1'b0) verdict(0);
+        if (arvalid && vcnt >= RESTART) verdict(0);   // idle cycle
+        if (pi != si) begin
+          idle_out = idle_out + 1;
+          if (idle_out > 2000) verdict(0);
+        end else idle_out = 0;
+      end
+
+      if (pi - si > QN - 8) verdict(0);
+      if (arvalid) vcnt = vcnt + 1;
+      else         vcnt = 0;
+    end
+  endtask
+
+  // n requests back to back, then g cycles with arvalid low
+  task burst(input int n, input int g);
+    begin
+      streak_left = n;
+      gap_left    = g;
+      while (!finished && (streak_left > 0 || gap_left > 0 || (arvalid && !hs))) tick;
+    end
+  endtask
+
+  task ticks(input int n);
+    int i;
+    begin
+      for (i = 0; i < n && !finished; i = i + 1) tick;
+    end
+  endtask
+
+  // stop requesting, all requests must complete, nothing more may come
+  task drain;
+    begin
+      autom = 0;
+      streak_left = 0;
+      gap_left = 0;
+      while (!finished && (arvalid && !hs)) tick;
+      while (!finished && (pi != si || exp_access)) tick;
+      ticks(12);
+    end
+  endtask
+
+  task do_reset;
+    begin
+      @(posedge clk);
+      #1;
+      rst_n = 0;
+      arvalid = 0;
+      pready = 0;
+      autom = 0;
+      streak_left = 0;
+      gap_left = 0;
+      repeat (5) @(posedge clk);
+      #1;
+      rst_n = 1;
+      si = pi;
+      exp_access = 0;
+      vcnt = 0;
+      hs = 0;
+      idle_out = 0;
+      wforce = -1;
+      ticks(rnd(1, 4));
+    end
+  endtask
+
+  task pick_modes;
+    begin
+      smode = rnd(0, 4);
+      gmode = rnd(0, 4);
+      wmode = rnd(0, 7);
+      wfix  = rnd(0, 5);
+      amode = rnd(0, 12);
+      pmode = rnd(0, 2);
+    end
+  endtask
+
+  task long_wait(input int w);
+    begin
+      // stream without a gap
+      wforce = w;
+      burst(6, 0);
+      // gap in the middle of the long wait, then held high
+      wforce = w;
+      burst(1, 1);
+      burst(8, 0);
+    end
+  endtask
+
+  // ---------------------------------------------------------------- main
+  int w, g, s, n, k;
+  initial begin
+    do_reset;
+
+    // simple single requests
+    amode = 1; wmode = 0; pmode = 1;
+    for (n = 0; n < 10; n = n + 1) burst(1, 10);
+    burst(200, 0);
+    drain;
+
+    // fixed wait states, held stream
+    for (w = 0; w <= 40; w = w + 1) begin
+      wmode = 1; wfix = w; pmode = w % 3; amode = 9;
+      burst(40, rnd(1, 8));
+    end
+    drain;
+
+    // each address pattern, zero and random wait states
+    for (k = 0; k <= 9; k = k + 1) begin
+      amode = k;
+      wmode = 0; pmode = 1; burst(300, 3);
+      wmode = 2; pmode = 2; burst(300, 1);
+    end
+    drain;
+
+    // short burst, exact gap, then held stream
+    amode = 9;
+    for (w = 0; w <= 6; w = w + 1)
+      for (g = 1; g <= 8; g = g + 1)
+        for (s = 1; s <= 5; s = s + 1) begin
+          wmode = 1; wfix = w; pmode = rnd(0, 2);
+          burst(s, g);
+          burst(12, rnd(1, 9));
+        end
+    drain;
+
+    // long wait states
+    wmode = 0; pmode = 0;
+    for (k = 4; k <= 10; k = k + 1)
+      for (n = -1; n <= 1; n = n + 1)
+        long_wait((1 << k) + n);
+    drain;
+
+    // resets in the middle of traffic
+    for (k = 0; k < 12 && !finished; k = k + 1) begin
+      pick_modes;
+      autom = 1;
+      ticks(rnd(20, 300));
+      do_reset;
+      wmode = rnd(0, 2); wfix = 1;
+      burst(20, 0);
+    end
+    drain;
+
+    // random traffic, modes changed on the fly, no reset from here on
+    for (k = 0; k < 900 && !finished; k = k + 1) begin
+      pick_modes;
+      autom = 1;
+      ticks(rnd(50, 600));
+      if (k % 25 == 24) drain;
+    end
+    drain;
+
+    // long idle times, then a held stream
+    wmode = 0; pmode = 1;
+    burst(4, 300);   burst(20, 1);
+    burst(4, 1100);  burst(20, 1);
+    burst(4, 4200);  burst(20, 1);
+    burst(4, 66000); burst(40, 1);
+
+    // very long wait states
+    long_wait(4097);
+    wforce = 66000;
+    burst(20, 0);
+
+    // very long held stream
+    amode = 9;
+    wmode = 0; burst(67000, 0);
+    wmode = 3; burst(4000, 0);
+    wmode = 6; burst(2000, 0);
+    wmode = 7; burst(2000, 0);
+    wmode = 0; burst(500, 1);
+    drain;
+
+    verdict(1);
+  end
+endmodule

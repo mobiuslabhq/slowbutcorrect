@@ -18,13 +18,14 @@ different ways, must PASS. No model judges anything.
 
 ## Status
 
-**Early prototype.** The circuits and the grader are tested. The model scores are not: they come from one
-run per model and older versions of some problems. Read [RESULTS.md](RESULTS.md) before quoting a number.
+**Early prototype.** The circuits and the grader are tested. The model scores are thin: single runs from early
+December, and 18 new runs of one model. Read [RESULTS.md](RESULTS.md) before quoting a number.
 
 - 20 problems, 177 circuits: 163 core circuits and 14 circuits in 7 stall pairs.
 - What the first runs suggest: models **rarely miss** these slow circuits, and **more often reject correct ones**.
-- Open question: do they miss slowdowns that appear only after a **long stall**? One problem hinted at it.
-  The stall pairs were built to test that. No model has been run on the new pairs yet.
+- Do they miss slowdowns that appear only after a **long stall**? One problem hinted at it, and the stall pairs were
+  built to test it. **The hint did not hold for `opus`:** it caught the long-stall bug in all 19 usable pairs.
+  Other models have not been run on the pairs.
 
 ## The stall pairs
 
@@ -44,7 +45,7 @@ random draws almost never produce a long stall. The same checker on `p02`, 100,0
 | 10% | no | 670 cycles | all 10 circuits right |
 | 80%, 50%, 25%, 10% | yes | | all 10 circuits right |
 
-This shows how the trap works. It does not show that any model falls into it.
+This shows how the trap works. In 16 graded runs, `opus` did not fall into it: its testbenches add long stalls on purpose.
 
 ## Problems
 
@@ -107,7 +108,7 @@ For every problem `check.py` checks that:
 ## Related work
 
 - [RTLReviewBench](https://arxiv.org/abs/2611.21678): models review RTL without simulating it, and rarely miss bugs but
-  often reject correct code. Our first runs point the same way for written testbenches.
+  often reject correct code. Our December runs point the same way for written testbenches. The 18 newer ones do not.
 - [DVBench](https://arxiv.org/abs/2611.25066): complete UVM verification tasks for agents.
 - [CVDP](https://arxiv.org/abs/2506.14074): a broad set of RTL design and verification tasks.
 - [PerfReasoning](https://arxiv.org/abs/2609.04476): reasoning about hardware performance and writing performance models.

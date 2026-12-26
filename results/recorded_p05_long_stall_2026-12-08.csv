@@ -1,0 +1,7 @@
+model,bad_long_bstall,bad_long_wstall
+agent/haiku,missed,missed
+agent/opus,caught,missed
+agent/sonnet,caught,missed
+claude/haiku,caught,missed
+claude/opus,caught,missed
+claude/sonnet,caught,caught

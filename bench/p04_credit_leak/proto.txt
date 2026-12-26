@@ -1,0 +1,2 @@
+m_arvalid m_arready m_araddr m_arid m_arlen
+s_rvalid s_rready s_rid s_rlast

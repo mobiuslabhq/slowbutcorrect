@@ -1,0 +1,4 @@
+duts/
+__pycache__/
+runs/
+*.vvp

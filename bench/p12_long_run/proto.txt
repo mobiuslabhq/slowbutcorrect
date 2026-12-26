@@ -1,0 +1,1 @@
+s_rvalid s_rready s_rdata s_rid s_rlast

@@ -1,0 +1,2 @@
+m_awvalid m_awready m_awlen
+m_wvalid m_wready m_wdata m_wlast

@@ -1,0 +1,7 @@
+model,circuits,slow_missed,slow_total,good_rejected,good_total,no_verdict
+agent/haiku,156,2,82,4,74,0
+agent/opus,128,0,66,7,62,4
+agent/sonnet,163,3,86,9,77,5
+claude/haiku,114,1,58,10,56,11
+claude/opus,114,1,58,1,56,20
+claude/sonnet,114,0,58,9,56,16
